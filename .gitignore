@@ -32,3 +32,8 @@ next-env.d.ts
 *.log
 npm-debug.log*
 .vercel
+
+# Подсказки для ИИ-помощников, которые генерирует next dev
+AGENTS.md
+CLAUDE.md
+.claude/
