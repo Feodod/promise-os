@@ -360,6 +360,8 @@ const CAP_LABELS: [keyof Capabilities, string][] = [
   ["canReadRefunds", "Чтение возвратов"],
   ["canCreateRefund", "Создание возврата (через сотрудника)"],
   ["canReadReceipts", "Чтение чеков"],
+  ["canCreateInvoice", "Повторный счёт (create_invoice, возврат продаж)"],
+  ["canReadInvoice", "Статус счёта (get_invoice)"],
 ];
 
 function CapabilitiesView({ caps, tools }: { caps: Capabilities; tools: McpStatusResponse["tools"] | null }) {

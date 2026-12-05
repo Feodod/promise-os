@@ -234,18 +234,87 @@ const MIGRATIONS: string[] = [
     created_at TEXT NOT NULL
   );
   `,
+  // 2: sales recovery (unpaid orders → analysis → re-issued invoice via MCP create_invoice).
+  // No FOREIGN KEYs, like agent_runs / timeline_events: resetDemoData can wipe tables in any order.
+  `
+  CREATE TABLE IF NOT EXISTS recovery_cases (
+    id TEXT PRIMARY KEY,
+    merchant_id TEXT NOT NULL,
+    promise_id TEXT,
+    promise_code TEXT,
+    source TEXT NOT NULL CHECK (source IN ('LOCAL','PROVIDER')),
+    external_payment_id TEXT,
+    amount_minor INTEGER NOT NULL CHECK (amount_minor >= 0),
+    currency TEXT NOT NULL,
+    description TEXT NOT NULL,
+    state TEXT NOT NULL,
+    reason TEXT,
+    decision_json TEXT,
+    plan_json TEXT,
+    engine_json TEXT,
+    invoice_id TEXT,
+    invoice_url TEXT,
+    invoice_status TEXT,
+    invoice_amount_minor INTEGER CHECK (invoice_amount_minor IS NULL OR invoice_amount_minor >= 0),
+    invoice_expires_at TEXT,
+    invoice_count INTEGER NOT NULL DEFAULT 0,
+    invoice_requested_at TEXT,
+    recovered_payment_id TEXT,
+    active_lock TEXT UNIQUE,
+    check_count INTEGER NOT NULL DEFAULT 0,
+    last_checked_at TEXT,
+    sent_at TEXT,
+    error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_recovery_cases_merchant ON recovery_cases(merchant_id, created_at);
+  CREATE INDEX IF NOT EXISTS idx_recovery_cases_promise ON recovery_cases(merchant_id, promise_id);
+  -- A provider invoice belongs to one case only.
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_recovery_cases_invoice ON recovery_cases(invoice_id) WHERE invoice_id IS NOT NULL;
+  -- One case per order (a closed case is reopened explicitly, never duplicated).
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_recovery_cases_code ON recovery_cases(merchant_id, promise_code) WHERE promise_code IS NOT NULL;
+  -- One case per provider payment that is not matched to an order code.
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_recovery_cases_ext ON recovery_cases(merchant_id, external_payment_id)
+    WHERE external_payment_id IS NOT NULL AND promise_code IS NULL;
+
+  CREATE TABLE IF NOT EXISTS recovery_events (
+    id TEXT PRIMARY KEY,
+    merchant_id TEXT NOT NULL,
+    case_id TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    source TEXT NOT NULL CHECK (source IN ('LIVE_MCP','LIVE_APP','LLM','SIMULATED','HUMAN','DEMO')),
+    title TEXT NOT NULL,
+    metadata_json TEXT,
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_recovery_events_case ON recovery_events(merchant_id, case_id, created_at);
+  `,
 ];
 
 type Global = typeof globalThis & { __promiseOsDb?: DatabaseSync };
 
+/**
+ * The connection is cached on globalThis and survives dev hot reloads, but a reloaded db.ts may carry new
+ * migrations: the first call of each module instance re-checks schema_migrations (one cheap SELECT).
+ */
+let migrationsChecked = false;
+
 export function db(): DatabaseSync {
   const g = globalThis as Global;
-  if (g.__promiseOsDb) return g.__promiseOsDb;
+  if (g.__promiseOsDb) {
+    if (!migrationsChecked) {
+      migrate(g.__promiseOsDb);
+      migrationsChecked = true;
+    }
+    return g.__promiseOsDb;
+  }
   const file = env().DB_PATH ?? path.join(dataDir(), "promise-os.db");
   const database = new DatabaseSync(file);
   database.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
   migrate(database);
   ensurePaymentIdIndex(database);
+  migrationsChecked = true;
   g.__promiseOsDb = database;
   return database;
 }

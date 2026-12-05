@@ -26,6 +26,13 @@ const EnvSchema = z.object({
   /** openai-compatible only: sent as `reasoning_effort` (e.g. "none" turns off thinking in Ollama). */
   LLM_REASONING_EFFORT: z.enum(["none", "low", "medium", "high"]).optional(),
 
+  /** Sales Recovery decision engine: "llm" = the LLM above answering decision questions; "jev" = Jev System One API. */
+  DECISION_ENGINE: z.enum(["llm", "jev"]).default("llm"),
+  /** Jev (TypeSafe AI) decision API — POST /v1/systemone per docs.typesafe.ai, verified live. Not called without a key. */
+  JEV_API_URL: z.string().optional(),
+  JEV_API_KEY: z.string().optional(),
+  JEV_MODEL: z.string().default("jev-latest"),
+
   YOOKASSA_MCP_URL: z.string().url().default("https://mcp.yookassa.ru/hackathon"),
   YOOKASSA_MCP_TOKEN: z.string().optional(),
   YOOKASSA_GATEWAY_ID: z.string().optional(),

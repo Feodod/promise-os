@@ -1,6 +1,6 @@
 import "server-only";
 import { ApiError, buyerKey, currentTenant, isStaff } from "./context";
-import { agentActions, agentRuns, experiments, integrations, mcpTraces, payments, promises, refunds, sessions, timeline, type Merchant, type PromiseRecord } from "./repo";
+import { agentActions, agentRuns, experiments, integrations, mcpTraces, payments, promises, recoveryCases, refunds, sessions, timeline, type Merchant, type PromiseRecord } from "./repo";
 import { capabilitiesFromIntegration, ensureDiscovery, resolveConnection, type Capabilities } from "./mcp/yookassa";
 import { llm } from "./llm/provider";
 import { refundableMinor } from "./refund-service";
@@ -94,6 +94,23 @@ export async function assertDemoOrderAllowed(merchantId: string): Promise<Capabi
 }
 
 /** `capabilities` overrides the cached snapshot (pass freshCapabilities() in buyer-facing reads). */
+/**
+ * The order's recovery invoice (sales recovery) while it holds the order lock: the buyer page shows its payment link
+ * instead of «Оплатить» / «Отменить» (both would be refused while the invoice may be paid).
+ */
+function recoveryInvoiceView(merchant: Merchant, promiseId: string) {
+  const held = recoveryCases.forPromise(merchant.id, promiseId).find((c) => c.activeLock);
+  if (!held) return null;
+  const sent = held.state === "INVOICE_SENT";
+  return {
+    state: held.state,
+    url: sent && held.invoiceUrl && /^https:\/\//i.test(held.invoiceUrl) ? held.invoiceUrl : null,
+    amountMinor: held.invoiceAmountMinor,
+    currency: held.currency,
+    expiresAt: sent ? held.invoiceExpiresAt : null,
+  };
+}
+
 export function promiseView(merchant: Merchant, promise: PromiseRecord, asStaff: boolean, capabilities?: Capabilities) {
   const caps = capabilities ?? cachedCapabilities(merchant.id);
   const pays = payments.listByPromise(merchant.id, promise.id).map((p) => ({
@@ -137,6 +154,7 @@ export function promiseView(merchant: Merchant, promise: PromiseRecord, asStaff:
     },
     merchant: { id: merchant.id, name: merchant.name, timezone: merchant.timezone, rescueBudgetMinor: merchant.policy.rescueBudgetMinor, receiptsEnabled: merchant.config.receipt.enabled, demoOrdersWithoutPayment: demoOrderAvailable(merchant, caps, pays.length > 0) },
     payments: pays,
+    recoveryInvoice: recoveryInvoiceView(merchant, promise.id),
     refunds: refunds.listByPromise(merchant.id, promise.id),
     refundable: refundableMinor(merchant, promise.id),
     timeline: timeline.forPromise(merchant.id, promise.id),

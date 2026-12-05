@@ -13,14 +13,25 @@ export type StructuredRequest<T> = {
   schema: z.ZodType<T>;
   schemaName: string;
   /** Lets the deterministic MOCK provider know which task it is solving. */
-  task: "intent" | "ranking" | "recovery";
+  task: "intent" | "ranking" | "recovery" | "sales_decision";
   maxTokens?: number;
 };
+
+/** Token usage reported by the provider; null when the provider does not report it. */
+export type LlmUsage = { inputTokens: number | null; outputTokens: number | null };
 
 export interface LlmProvider {
   id: "anthropic" | "openai-compatible" | "mock";
   model: string;
   structured<T>(req: StructuredRequest<T>): Promise<T>;
+  /** Same as structured(), plus token usage (optional so that test fakes need not implement it). */
+  structuredWithUsage?<T>(req: StructuredRequest<T>): Promise<{ data: T; usage: LlmUsage }>;
+}
+
+const NO_USAGE: LlmUsage = { inputTokens: null, outputTokens: null };
+
+function tokenCount(v: unknown): number | null {
+  return typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : null;
 }
 
 export type LlmStatus =
@@ -56,6 +67,10 @@ class AnthropicProvider implements LlmProvider {
   }
 
   async structured<T>(req: StructuredRequest<T>): Promise<T> {
+    return (await this.structuredWithUsage(req)).data;
+  }
+
+  async structuredWithUsage<T>(req: StructuredRequest<T>): Promise<{ data: T; usage: LlmUsage }> {
     try {
       const useFallbacks = FALLBACK_CAPABLE.has(this.model);
       // The SDK parses every text block with format.parse and throws on refusal text or output cut off by
@@ -92,7 +107,8 @@ class AnthropicProvider implements LlmProvider {
       }
       const parsed = req.schema.safeParse(response.parsed_output);
       if (!parsed.success) throw new LlmError("INVALID_OUTPUT", "Ответ модели не прошёл Zod-валидацию");
-      return parsed.data;
+      const u = response.usage as { input_tokens?: unknown; output_tokens?: unknown } | undefined;
+      return { data: parsed.data, usage: { inputTokens: tokenCount(u?.input_tokens), outputTokens: tokenCount(u?.output_tokens) } };
     } catch (e) {
       if (e instanceof LlmError) throw e;
       // Safety net if the SDK still throws its own structured-output parse error (no stop_reason available then).
@@ -118,11 +134,13 @@ class OpenAiCompatibleProvider implements LlmProvider {
     public model: string,
     private baseUrl: string,
     private apiKey: string,
+    /** Overrides for eval runs against another model/endpoint; default to LLM_REASONING_EFFORT / LLM_TIMEOUT_MS. */
+    private opts: OpenAiCompatibleOptions = {},
   ) {}
 
   private async post(body: Record<string, unknown>) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), env().LLM_TIMEOUT_MS);
+    const timer = setTimeout(() => controller.abort(), this.opts.timeoutMs ?? env().LLM_TIMEOUT_MS);
     try {
       return await fetch(`${this.baseUrl.replace(/\/$/, "")}/chat/completions`, {
         method: "POST",
@@ -139,6 +157,10 @@ class OpenAiCompatibleProvider implements LlmProvider {
   }
 
   async structured<T>(req: StructuredRequest<T>): Promise<T> {
+    return (await this.structuredWithUsage(req)).data;
+  }
+
+  async structuredWithUsage<T>(req: StructuredRequest<T>): Promise<{ data: T; usage: LlmUsage }> {
     const jsonSchema = z.toJSONSchema(req.schema as z.ZodType, { target: "draft-7" });
     const messages = [
       {
@@ -147,7 +169,7 @@ class OpenAiCompatibleProvider implements LlmProvider {
       },
       ...req.messages,
     ];
-    const effort = env().LLM_REASONING_EFFORT;
+    const effort = this.opts.reasoningEffort !== undefined ? this.opts.reasoningEffort : env().LLM_REASONING_EFFORT;
     const base = { model: this.model, messages, ...(effort ? { reasoning_effort: effort } : {}) };
     let res = await this.post({
       ...base,
@@ -158,7 +180,15 @@ class OpenAiCompatibleProvider implements LlmProvider {
     }
     if (res.status === 401 || res.status === 403) throw new LlmError("NOT_CONFIGURED", "LLM: неверный ключ API");
     if (!res.ok) throw new LlmError("PROVIDER_ERROR", `LLM HTTP ${res.status}`);
-    const body = (await res.json()) as { choices?: { message?: { content?: string; refusal?: string | null } }[] };
+    let body: {
+      choices?: { message?: { content?: string; refusal?: string | null } }[];
+      usage?: { prompt_tokens?: unknown; completion_tokens?: unknown };
+    };
+    try {
+      body = await res.json();
+    } catch {
+      throw new LlmError("PROVIDER_ERROR", "LLM вернула не-JSON ответ");
+    }
     const msg = body.choices?.[0]?.message;
     if (msg?.refusal) throw new LlmError("REFUSAL", "Модель отказалась обработать запрос");
     const text = (msg?.content ?? "").trim().replace(/^```(?:json)?\s*|\s*```$/g, "");
@@ -170,7 +200,10 @@ class OpenAiCompatibleProvider implements LlmProvider {
     }
     const parsed = req.schema.safeParse(raw);
     if (!parsed.success) throw new LlmError("INVALID_OUTPUT", "Ответ модели не прошёл Zod-валидацию");
-    return parsed.data;
+    return {
+      data: parsed.data,
+      usage: { inputTokens: tokenCount(body.usage?.prompt_tokens), outputTokens: tokenCount(body.usage?.completion_tokens) },
+    };
   }
 }
 
@@ -183,6 +216,28 @@ class MockProvider implements LlmProvider {
     if (!parsed.success) throw new LlmError("INVALID_OUTPUT", "MOCK вернул невалидный объект");
     return parsed.data;
   }
+  async structuredWithUsage<T>(req: StructuredRequest<T>): Promise<{ data: T; usage: LlmUsage }> {
+    return { data: await this.structured(req), usage: NO_USAGE };
+  }
+}
+
+export type OpenAiCompatibleOptions = {
+  /** Sent as `reasoning_effort`; null = do not send it. undefined = LLM_REASONING_EFFORT. */
+  reasoningEffort?: string | null;
+  timeoutMs?: number;
+};
+
+/**
+ * Build an OpenAI-compatible provider directly (eval: compare models/endpoints without touching .env).
+ * The caller decides the key; it is never taken from env here, so it cannot leak to another host.
+ */
+export function openAiCompatibleProvider(baseUrl: string, apiKey: string, model: string, opts: OpenAiCompatibleOptions = {}): LlmProvider {
+  return new OpenAiCompatibleProvider(model, baseUrl, apiKey, opts);
+}
+
+/** The deterministic MOCK provider (tests / offline rehearsal; labelled MOCK everywhere). */
+export function mockProvider(): LlmProvider {
+  return new MockProvider();
 }
 
 export function llm(): LlmStatus {

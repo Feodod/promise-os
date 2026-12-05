@@ -6,6 +6,7 @@ import { ensureDiscovery, mcpCreateRefund, mcpListRefunds, type Capabilities, ty
 import { McpCallError } from "./mcp/client";
 import { env } from "./env";
 import { amountValueToMinor, formatMoney, minorToAmountValue } from "@/lib/domain/money";
+import { priceLines, type OrderLine } from "@/lib/domain/sales-recovery";
 
 /**
  * Refunds are a risky financial operation: the agent never performs them on its own.
@@ -70,20 +71,33 @@ export function requestRefund(merchant: Merchant, promiseId: string, amountMinor
   }
 }
 
-function refundReceipt(merchant: Merchant, promiseId: string, amountMinor: number): ReceiptPayload | null {
+/**
+ * Receipt of the refund. A full refund (the whole paid amount) repeats the order lines; when the payment was smaller
+ * than the order (a discounted recovery invoice) the lines are discounted the same way the invoice was (priceLines),
+ * so the items add up to the refunded amount. A partial refund is one line.
+ */
+function refundReceipt(merchant: Merchant, promiseId: string, amountMinor: number, paidMinor: number): ReceiptPayload | null {
   const cfg = merchant.config.receipt;
   if (!cfg.enabled) return null;
   const p = promises.get(merchant.id, promiseId)!;
   const contact = p.buyerContact;
   if (!contact || (!contact.email && !contact.phone)) throw new ApiError(400, "CONTACT_REQUIRED", "Нет контакта покупателя для чека возврата");
-  const full = amountMinor === p.amountMinor;
+  const lines: OrderLine[] = [
+    ...p.terms.items.map((i) => ({ description: i.title.slice(0, 128), unitMinor: i.unitPriceMinor, quantity: i.quantity, subject: cfg.paymentSubject })),
+    ...(p.terms.deliveryOption.priceMinor > 0 ? [{ description: `Доставка: ${p.terms.deliveryOption.name}`.slice(0, 128), unitMinor: p.terms.deliveryOption.priceMinor, quantity: 1, subject: "service" }] : []),
+  ];
+  const orderTotal = lines.reduce((s, l) => s + l.unitMinor * l.quantity, 0);
+  const full = amountMinor === paidMinor && paidMinor <= orderTotal;
   const items: ReceiptPayload["items"] = full
-    ? [
-        ...p.terms.items.map((i) => ({ description: i.title.slice(0, 128), amount: { value: minorToAmountValue(i.unitPriceMinor), currency: p.currency }, vat_code: cfg.vatCode, quantity: i.quantity, measure: "piece" as const, payment_subject: cfg.paymentSubject, payment_mode: cfg.paymentMode })),
-        ...(p.terms.deliveryOption.priceMinor > 0
-          ? [{ description: `Доставка: ${p.terms.deliveryOption.name}`.slice(0, 128), amount: { value: minorToAmountValue(p.terms.deliveryOption.priceMinor), currency: p.currency }, vat_code: cfg.vatCode, quantity: 1, measure: "piece" as const, payment_subject: "service", payment_mode: cfg.paymentMode }]
-          : []),
-      ]
+    ? priceLines(lines, paidMinor).map((l) => ({
+        description: l.description,
+        amount: { value: minorToAmountValue(l.finalUnitMinor), currency: p.currency },
+        vat_code: cfg.vatCode,
+        quantity: l.quantity,
+        measure: "piece" as const,
+        payment_subject: l.subject,
+        payment_mode: cfg.paymentMode,
+      }))
     : [{ description: `Частичный возврат: ${p.terms.items[0]?.title ?? "заказ"}`.slice(0, 128), amount: { value: minorToAmountValue(amountMinor), currency: p.currency }, vat_code: cfg.vatCode, quantity: 1, measure: "piece", payment_subject: cfg.paymentSubject, payment_mode: cfg.paymentMode }];
   return { customer: contact.email ? { email: contact.email } : { phone: contact.phone! }, items, internet: true, tax_system_code: cfg.taxSystemCode };
 }
@@ -159,7 +173,7 @@ async function preflight(merchant: Merchant, refund: RefundRecord, caps: Capabil
       /* read failure is not fatal: local accounting already bounds the amount */
     }
   }
-  return { go: true, externalPaymentId: payment.externalPaymentId, currency: payment.currency, receipt: refundReceipt(merchant, refund.promiseId, refund.amountMinor) };
+  return { go: true, externalPaymentId: payment.externalPaymentId, currency: payment.currency, receipt: refundReceipt(merchant, refund.promiseId, refund.amountMinor, payment.amountMinor) };
 }
 
 export async function staffDecideRefund(merchant: Merchant, refundId: string, decision: "approve" | "reject") {

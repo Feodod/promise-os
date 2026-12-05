@@ -8,6 +8,7 @@ import {
   conversations,
   experiments,
   promises,
+  recoveryCases,
   timeline,
   type CartLine,
   type DeliveryState,
@@ -349,6 +350,14 @@ export function cancelPromise(merchant: Merchant, promise: PromiseRecord, actor:
     throw new ApiError(409, "INVALID_STATE", "Отменить можно только до начала оплаты");
   }
   assertTransition(promise.status, "CANCELLED");
+  // A recovery invoice (sales recovery) may be payable right now: cancelling would let the buyer pay for a cancelled order.
+  const held = recoveryCases.forPromise(merchant.id, promise.id).find((c) => c.activeLock);
+  if (held) {
+    throw new ApiError(409, "RECOVERY_INVOICE_ACTIVE", "По заказу выставлен повторный счёт (возврат продаж) — отменить заказ сейчас нельзя: счёт ещё можно оплатить. Дождитесь, пока он истечёт, или свяжитесь с магазином", {
+      caseId: held.id,
+      state: held.state,
+    });
+  }
   if (promises.update(merchant.id, promise.id, promise.status, { status: "CANCELLED" })) {
     timeline.add({ merchantId: merchant.id, promiseId: promise.id, eventType: "cancelled", source: "HUMAN", actor, title: `${actor} отменил Promise до оплаты` });
   }

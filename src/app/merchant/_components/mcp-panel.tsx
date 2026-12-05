@@ -37,6 +37,8 @@ function CapabilityFlags({ caps }: { caps: Capabilities }) {
       <Flag on={caps.canReadRefunds}>get_refunds</Flag>
       <Flag on={caps.canCreateRefund}>create_refund</Flag>
       <Flag on={caps.canReadReceipts}>get_receipts</Flag>
+      <Flag on={caps.canCreateInvoice}>create_invoice</Flag>
+      <Flag on={caps.canReadInvoice}>get_invoice</Flag>
     </div>
   );
 }

@@ -2,7 +2,7 @@ import "server-only";
 import { ApiError } from "./context";
 import { isUniqueViolation, nowIso, tx } from "./db";
 import { env } from "./env";
-import { experiments, payments, promises, timeline, type Merchant, type PaymentRecord, type PromiseRecord } from "./repo";
+import { experiments, payments, promises, recoveryCases, timeline, type Merchant, type PaymentRecord, type PromiseRecord } from "./repo";
 import { ensureDiscovery, mcpCreatePayment, mcpGetPayment, mcpListPayments, type PaymentObject, type ReceiptPayload } from "./mcp/yookassa";
 import { McpCallError } from "./mcp/client";
 import { assertDeadlineAchievable, rebuildIfChanged } from "./promise-service";
@@ -134,6 +134,20 @@ class ReusedAttempt extends Error {}
 
 export type StartPaymentResult = { payment: PaymentRecord; promise: PromiseRecord; reused: boolean };
 
+/**
+ * A recovery invoice (sales-recovery module) for this order is being created, was sent or its outcome is unknown:
+ * a second payment of the same order could charge the buyer twice, so the ordinary checkout is refused.
+ */
+function assertNoRecoveryInvoice(merchant: Merchant, promiseId: string): void {
+  const held = recoveryCases.forPromise(merchant.id, promiseId).find((c) => c.activeLock);
+  if (held) {
+    throw new ApiError(409, "RECOVERY_INVOICE_ACTIVE", "По заказу уже выставлен повторный счёт (возврат продаж) — оплатите его по ссылке или дождитесь, пока он истечёт", {
+      caseId: held.id,
+      state: held.state,
+    });
+  }
+}
+
 export async function startPayment(merchant: Merchant, promiseId: string): Promise<StartPaymentResult> {
   let promise = promises.get(merchant.id, promiseId);
   if (!promise) throw new ApiError(404, "NOT_FOUND", "Promise не найден");
@@ -150,6 +164,7 @@ export async function startPayment(merchant: Merchant, promiseId: string): Promi
   if (promise.status !== "APPROVED") throw new ApiError(409, "NOT_APPROVED", "Сначала подтвердите условия Promise");
   if (promise.approvedTermsHash !== promise.termsHash) throw new ApiError(409, "TERMS_CHANGED", "Условия изменились после согласия");
   if (promise.paymentMode !== "LIVE_MCP") throw new ApiError(409, "DEMO_ORDER", "Это демо-заказ без оплаты");
+  assertNoRecoveryInvoice(merchant, promise.id);
 
   // Re-validate price/stock right before money moves.
   const changed = rebuildIfChanged(merchant, promise);
@@ -176,6 +191,7 @@ export async function startPayment(merchant: Merchant, promiseId: string): Promi
       // A parallel click already reserved the attempt while we awaited discovery: surface it as a reuse.
       if (fresh.status === "PAYMENT_PENDING" && payments.activeForPromise(merchant.id, promiseId)) throw new ReusedAttempt();
       if (fresh.status !== "APPROVED") throw new ApiError(409, "INVALID_STATE", "Статус Promise уже изменился");
+      assertNoRecoveryInvoice(merchant, promiseId);
       assertTransition("APPROVED", "PAYMENT_PENDING");
       const reserved = payments.insertReserved({ merchantId: merchant.id, promiseId, amountMinor: fresh.amountMinor, currency: fresh.currency, description });
       promises.update(merchant.id, promiseId, "APPROVED", { status: "PAYMENT_PENDING" });

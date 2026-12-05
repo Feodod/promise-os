@@ -19,8 +19,16 @@ export const ALL_FAKE_TOOLS = [
   "create_refund",
   "get_refund",
   "get_receipts",
+  "create_invoice",
+  "get_invoice",
 ] as const;
 export type FakeToolName = (typeof ALL_FAKE_TOOLS)[number];
+
+/**
+ * Tools enabled when no list is given: everything except the invoice tools (older tests assert the exact tools/list).
+ * Sales-recovery tests opt in with installFake({ tools: ALL_FAKE_TOOLS }); reset() then keeps that set by default.
+ */
+export const DEFAULT_FAKE_TOOLS: readonly FakeToolName[] = ALL_FAKE_TOOLS.filter((t) => t !== "create_invoice" && t !== "get_invoice");
 
 /**
  * - hang:               never answers (client times out); nothing is created.
@@ -31,8 +39,23 @@ export type FakeToolName = (typeof ALL_FAKE_TOOLS)[number];
  * - garbage:            answers with non-JSON prose.
  * - echo_token:         includes the bearer token and an Authorization header in the payload.
  * - canceled_on_create: create_payment immediately returns a payment in status "canceled".
+ * - internal_error:     isError without a "rejected before execution" marker (for create_* → OUTCOME_UNKNOWN);
+ *                       create_invoice still creates the invoice first, like an upstream timeout would.
+ * - bad_schema:         create_invoice / get_invoice answer with an object that is not a valid invoice (id too short).
+ *
+ * create_invoice / get_invoice support: hang, hang_after_create, is_error, internal_error, wrong_amount, garbage,
+ * echo_token, bad_schema.
  */
-export type FailureMode = "hang" | "hang_after_create" | "is_error" | "wrong_amount" | "garbage" | "echo_token" | "canceled_on_create";
+export type FailureMode =
+  | "hang"
+  | "hang_after_create"
+  | "is_error"
+  | "wrong_amount"
+  | "garbage"
+  | "echo_token"
+  | "canceled_on_create"
+  | "internal_error"
+  | "bad_schema";
 
 export type FakePayment = {
   id: string;
@@ -56,6 +79,21 @@ export type FakeRefund = {
   created_at: string;
 };
 
+export type FakeInvoice = {
+  /** 39 characters, like the live schema: "in-" + UUID. */
+  id: string;
+  status: "pending" | "succeeded" | "canceled";
+  amount: { value: string; currency: string };
+  description: string | null;
+  cart: unknown[];
+  expires_at: string;
+  url: string;
+  payment_details?: { id: string; status: string };
+  created_at: string;
+  receipt?: unknown;
+  test: true;
+};
+
 export type RecordedCall = { tool: FakeToolName; args: Record<string, unknown> };
 
 export type ResponseStyle = "text" | "structured";
@@ -72,6 +110,7 @@ function toValue(minor: number): string {
 export class FakeYooKassaMcp {
   readonly payments = new Map<string, FakePayment>();
   readonly refunds = new Map<string, FakeRefund>();
+  readonly invoices = new Map<string, FakeInvoice>();
   readonly calls: RecordedCall[] = [];
   readonly connections: McpConnectionConfig[] = [];
   listToolsCount = 0;
@@ -79,9 +118,12 @@ export class FakeYooKassaMcp {
   responseStyle: ResponseStyle = "text";
   private failures = new Map<FakeToolName, FailureMode[]>();
   private seq = 0;
+  /** Tool set restored by reset() without an explicit list: the constructor's list, else DEFAULT_FAKE_TOOLS. */
+  private readonly defaultTools: readonly FakeToolName[];
 
   constructor(opts: { tools?: readonly FakeToolName[] } = {}) {
-    this.enabledTools = new Set(opts.tools ?? ALL_FAKE_TOOLS);
+    this.defaultTools = opts.tools ?? DEFAULT_FAKE_TOOLS;
+    this.enabledTools = new Set(this.defaultTools);
   }
 
   /* ---------------- test controls ---------------- */
@@ -89,11 +131,12 @@ export class FakeYooKassaMcp {
   reset(opts: { tools?: readonly FakeToolName[] } = {}) {
     this.payments.clear();
     this.refunds.clear();
+    this.invoices.clear();
     this.calls.length = 0;
     this.connections.length = 0;
     this.listToolsCount = 0;
     this.failures.clear();
-    this.enabledTools = new Set(opts.tools ?? ALL_FAKE_TOOLS);
+    this.enabledTools = new Set(opts.tools ?? this.defaultTools);
     this.responseStyle = "text";
   }
 
@@ -139,6 +182,50 @@ export class FakeYooKassaMcp {
     return refund;
   }
 
+  /**
+   * The buyer pays the invoice on the YooKassa page: a payment (succeeded by default) for the invoice amount is
+   * created and linked through payment_details; the invoice becomes succeeded when the payment did.
+   */
+  payInvoice(id: string, opts: { paymentStatus?: "succeeded" | "pending" | "waiting_for_capture" | "canceled"; amountValue?: string } = {}): FakePayment {
+    const inv = this.invoices.get(id);
+    if (!inv) throw new Error(`fake: no invoice ${id}`);
+    if (inv.status !== "pending") throw new Error(`fake: invoice ${id} is ${inv.status}, cannot be paid`);
+    const status = opts.paymentStatus ?? "succeeded";
+    const payment = this.injectPayment({
+      status,
+      paid: status === "succeeded" || status === "waiting_for_capture",
+      amount: { value: opts.amountValue ?? inv.amount.value, currency: inv.amount.currency },
+      description: inv.description ?? "",
+    });
+    inv.payment_details = { id: payment.id, status };
+    if (status === "succeeded") inv.status = "succeeded";
+    return payment;
+  }
+
+  setInvoiceStatus(id: string, status: FakeInvoice["status"]) {
+    const inv = this.invoices.get(id);
+    if (!inv) throw new Error(`fake: no invoice ${id}`);
+    inv.status = status;
+  }
+
+  /** An invoice that exists on the "YooKassa side" without a create_invoice call from the app (e.g. for adopt tests). */
+  injectInvoice(p: Partial<FakeInvoice> & { amount: { value: string; currency: string } }): FakeInvoice {
+    const id = this.nextInvoiceId();
+    const invoice: FakeInvoice = {
+      id,
+      status: "pending",
+      description: null,
+      cart: [],
+      expires_at: new Date(Date.now() + 24 * 3600_000).toISOString(),
+      url: `https://yookassa.test/invoices/${id}`,
+      created_at: new Date().toISOString(),
+      test: true,
+      ...p,
+    };
+    this.invoices.set(invoice.id, invoice);
+    return invoice;
+  }
+
   revealHidden() {
     for (const p of this.payments.values()) p.hiddenFromList = false;
   }
@@ -159,6 +246,10 @@ export class FakeYooKassaMcp {
   private nextId(prefix: string) {
     this.seq += 1;
     return `${prefix}_${String(this.seq).padStart(4, "0")}_${crypto.randomBytes(3).toString("hex")}`;
+  }
+
+  private nextInvoiceId() {
+    return `in-${crypto.randomUUID()}`;
   }
 
   private takeFailure(tool: FakeToolName): FailureMode | null {
@@ -192,6 +283,16 @@ export class FakeYooKassaMcp {
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     const { hiddenFromList: _h, ...rest } = p;
     return rest;
+  }
+
+  /**
+   * As the live get_invoice / create_invoice output schema: no created_at at all, and expires_at "only for invoices
+   * in status pending" (.data/invoice_tools.json). The fake keeps both internally for its own bookkeeping.
+   */
+  private publicInvoice(inv: FakeInvoice) {
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    const { cart: _c, receipt: _r, created_at: _t, expires_at, ...rest } = inv;
+    return inv.status === "pending" ? { ...rest, expires_at } : rest;
   }
 
   private buildServer(cfg: McpConnectionConfig): McpServer {
@@ -301,6 +402,52 @@ export class FakeYooKassaMcp {
       return this.ok({ type: "list", items, next_cursor: null });
     });
 
+    register("create_invoice", "Создаёт счет на оплату через ЮKassa", async (args, signal) => {
+      const failure = this.takeFailure("create_invoice");
+      if (failure === "hang") return this.hang(signal);
+      if (failure === "is_error") return this.error("invalid_request", "Invoice rejected");
+      if (failure === "garbage") return { content: [{ type: "text", text: "Счёт, наверное, создан. Проверьте позже." }] };
+      const invalid = validateInvoiceArgs(args);
+      if (invalid) return this.error("invalid_request", invalid);
+      const amount = args.amount as { value: string; currency: string };
+      const id = this.nextInvoiceId();
+      const invoice: FakeInvoice = {
+        id,
+        status: "pending",
+        amount: { value: amount.value, currency: amount.currency },
+        description: typeof args.description === "string" ? args.description : null,
+        cart: JSON.parse(JSON.stringify(args.cart)) as unknown[],
+        expires_at: String(args.expires_at),
+        url: `https://yookassa.test/invoices/${id}`,
+        created_at: new Date().toISOString(),
+        test: true,
+        ...(args.receipt ? { receipt: args.receipt } : {}),
+      };
+      this.invoices.set(id, invoice);
+      if (failure === "hang_after_create") return this.hang(signal);
+      if (failure === "internal_error") return this.error("internal_server_error", "upstream timeout");
+      const out: Record<string, unknown> = { ...this.publicInvoice(invoice) };
+      if (failure === "wrong_amount") out.amount = { value: toValue(toMinor(amount.value) + 100), currency: amount.currency };
+      if (failure === "bad_schema") out.id = "inv_short";
+      if (failure === "echo_token") out.metadata = { debug: `Authorization: Bearer ${cfg.token}`, raw_token: cfg.token };
+      return this.ok(out);
+    });
+
+    register("get_invoice", "Возвращает счет", async (args, signal) => {
+      const failure = this.takeFailure("get_invoice");
+      if (failure === "hang") return this.hang(signal);
+      if (failure === "is_error" || failure === "internal_error") return this.error("internal", "temporary failure");
+      if (failure === "garbage") return { content: [{ type: "text", text: "Счёт где-то есть." }] };
+      const id = String(args.id ?? "");
+      if (id.length !== 39) return this.error("invalid_request", "id must be 39 characters");
+      const inv = this.invoices.get(id);
+      if (!inv) return this.error("not_found", `invoice ${id} not found`);
+      const out: Record<string, unknown> = { ...this.publicInvoice(inv) };
+      if (failure === "wrong_amount") out.amount = { value: toValue(toMinor(inv.amount.value) + 100), currency: inv.amount.currency };
+      if (failure === "bad_schema") out.id = "inv_short";
+      return this.ok(out);
+    });
+
     register("get_receipts", "Список чеков", async () => this.ok({ type: "list", items: [], next_cursor: null }));
 
     // Count discovery calls: wrap the tools/list request handler installed by McpServer.
@@ -317,4 +464,61 @@ export class FakeYooKassaMcp {
     }
     return server;
   }
+}
+
+/* ---------------- create_invoice validation (fields per the live tools/list schema) ---------------- */
+
+function isMoney(v: unknown): v is { value: string; currency: string } {
+  if (!v || typeof v !== "object") return false;
+  const m = v as { value?: unknown; currency?: unknown };
+  return typeof m.value === "string" && /^\d+(\.\d{1,2})?$/.test(m.value) && typeof m.currency === "string" && m.currency.length > 0;
+}
+
+/**
+ * Required: amount, cart, expires_at (future date-time); description ≤128; cart lines {description 1..128, price,
+ * quantity > 0, discount_price?}; receipt (if sent): customer email|phone, internet, items, tax_system_code.
+ * Like YooKassa, the money must add up: Σ cart (discount_price ?? price) × quantity and Σ receipt amount × quantity
+ * both equal amount. Returns an error text or null.
+ */
+export function validateInvoiceArgs(args: Record<string, unknown>): string | null {
+  if (!isMoney(args.amount)) return "amount.value/amount.currency required";
+  const amountMinor = toMinor(args.amount.value);
+  if (amountMinor <= 0) return "amount must be positive";
+  if (args.description !== undefined && (typeof args.description !== "string" || args.description.length > 128)) return "description must be ≤128 chars";
+  if (typeof args.expires_at !== "string" || Number.isNaN(Date.parse(args.expires_at))) return "expires_at (date-time) required";
+  if (Date.parse(args.expires_at) <= Date.now()) return "expires_at must be in the future";
+  if (!Array.isArray(args.cart) || args.cart.length === 0) return "cart required";
+  let cartMinor = 0;
+  for (const raw of args.cart) {
+    const line = raw as { description?: unknown; price?: unknown; discount_price?: unknown; quantity?: unknown };
+    if (typeof line.description !== "string" || line.description.length < 1 || line.description.length > 128) return "cart.description must be 1..128 chars";
+    if (!isMoney(line.price)) return "cart.price required";
+    if (line.discount_price !== undefined && !isMoney(line.discount_price)) return "cart.discount_price invalid";
+    if (typeof line.quantity !== "number" || !(line.quantity > 0)) return "cart.quantity must be > 0";
+    if (line.price.currency !== args.amount.currency) return "cart currency mismatch";
+    const unit = line.discount_price ? toMinor(line.discount_price.value) : toMinor(line.price.value);
+    if (line.discount_price && unit > toMinor(line.price.value)) return "cart.discount_price above price";
+    cartMinor += Math.round(unit * line.quantity);
+  }
+  if (cartMinor !== amountMinor) return `cart total ${toValue(cartMinor)} does not match amount ${args.amount.value}`;
+  if (args.receipt !== undefined) {
+    const r = args.receipt as { customer?: { email?: unknown; phone?: unknown }; internet?: unknown; items?: unknown; tax_system_code?: unknown };
+    if (!r || typeof r !== "object") return "receipt must be an object";
+    if (!r.customer || (typeof r.customer.email !== "string" && typeof r.customer.phone !== "string")) return "receipt.customer.email or phone required";
+    if (typeof r.internet !== "boolean") return "receipt.internet required";
+    if (typeof r.tax_system_code !== "number" || r.tax_system_code < 1 || r.tax_system_code > 6) return "receipt.tax_system_code required";
+    if (!Array.isArray(r.items) || r.items.length === 0 || r.items.length > 100) return "receipt.items required";
+    let receiptMinor = 0;
+    for (const raw of r.items) {
+      const it = raw as Record<string, unknown>;
+      if (!isMoney(it.amount)) return "receipt.items.amount required";
+      if (typeof it.description !== "string" || it.description.length < 1 || it.description.length > 128) return "receipt.items.description required";
+      if (!Number.isInteger(it.quantity) || (it.quantity as number) <= 0) return "receipt.items.quantity must be a positive integer";
+      if (typeof it.vat_code !== "number" || it.vat_code < 1 || it.vat_code > 12) return "receipt.items.vat_code required";
+      for (const k of ["measure", "payment_mode", "payment_subject"]) if (typeof it[k] !== "string") return `receipt.items.${k} required`;
+      receiptMinor += toMinor(it.amount.value) * (it.quantity as number);
+    }
+    if (receiptMinor !== amountMinor) return `receipt total ${toValue(receiptMinor)} does not match amount ${args.amount.value}`;
+  }
+  return null;
 }

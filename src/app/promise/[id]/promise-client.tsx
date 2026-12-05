@@ -400,9 +400,39 @@ export function PaymentPanel({
   const { promise: p, capabilities: caps, merchant } = view;
   const active = view.payments.find((x) => x.active);
   const mode = checkoutMode(caps);
+  // An active recovery invoice (sales recovery) replaces the ordinary checkout: paying or cancelling here would be refused.
+  const recovery = view.recoveryInvoice ?? null;
   return (
     <Card title="Оплата" actions={<SourceBadge source="LIVE_MCP">MCP ЮKassa</SourceBadge>}>
-      {p.status === "APPROVED" && (
+      {p.status === "APPROVED" && recovery && (
+        <div className="space-y-3">
+          {recovery.state === "INVOICE_SENT" ? (
+            <>
+              <p className="text-sm text-slate-700">
+                Магазин выставил повторный счёт ЮKassa по этому заказу
+                {recovery.amountMinor != null ? (
+                  <>
+                    {" "}
+                    на <b>{formatMoney(recovery.amountMinor)}</b>
+                  </>
+                ) : null}
+                {recovery.expiresAt ? <> — действует до {formatDateTime(recovery.expiresAt)}</> : null}. Оплатите его по ссылке: обычная оплата и отмена заказа недоступны, пока счёт действует.
+              </p>
+              {recovery.url ? (
+                <a href={recovery.url} target="_blank" rel="noopener noreferrer" className="inline-flex rounded-lg bg-indigo-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-indigo-700">
+                  Оплатить повторный счёт ↗
+                </a>
+              ) : (
+                <Notice tone="warn">Ссылка на счёт не получена от ЮKassa — свяжитесь с магазином.</Notice>
+              )}
+              <p className="text-xs text-slate-500">Оплата будет подтверждена через ЮKassa (get_invoice + get_payment), после этого статус заказа обновится.</p>
+            </>
+          ) : (
+            <Notice tone="warn">По заказу оформляется повторный счёт, магазин сверяет его с ЮKassa. Оплата и отмена заказа временно недоступны — свяжитесь с магазином.</Notice>
+          )}
+        </div>
+      )}
+      {p.status === "APPROVED" && !recovery && (
         <div className="space-y-3">
           {mode === "mcp_unavailable" ? (
             <>

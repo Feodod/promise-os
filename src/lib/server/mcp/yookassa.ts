@@ -21,9 +21,12 @@ export const ALLOWED_TOOLS = [
   "get_refunds_list",
   "create_refund",
   "get_receipts",
+  // Invoices (sales recovery): a hosted invoice page the buyer pays; get_invoice shows payment_details once paid.
+  "create_invoice",
+  "get_invoice",
 ] as const;
 export type AllowedTool = (typeof ALLOWED_TOOLS)[number];
-const MUTATING: AllowedTool[] = ["create_payment", "create_refund"];
+const MUTATING: AllowedTool[] = ["create_payment", "create_refund", "create_invoice"];
 
 const DISCOVERY_TTL_MS = 10 * 60 * 1000;
 
@@ -85,6 +88,32 @@ export const ReceiptsListSchema = z.looseObject({
   ),
   next_cursor: z.string().nullish(),
 });
+
+/** Invoice ids are exactly 39 characters per the live tools/list outputSchema (create_invoice / get_invoice). */
+export const INVOICE_ID_LENGTH = 39;
+
+export const InvoiceObjectSchema = z.looseObject({
+  id: z.string().length(INVOICE_ID_LENGTH),
+  status: z.string().min(1),
+  amount: AmountSchema,
+  description: z.string().nullish(),
+  expires_at: z.string().nullish(),
+  url: z.string().nullish(),
+  // Present only once the invoice has been paid (per the live schema): the YooKassa payment behind it.
+  payment_details: z.looseObject({ id: z.string().min(1), status: z.string().min(1) }).nullish(),
+  created_at: z.string().nullish(),
+});
+export type InvoiceObject = z.output<typeof InvoiceObjectSchema>;
+
+/** One line of the invoice cart (what the payer sees on the invoice page). Fields as in the live create_invoice schema. */
+export type InvoiceCartItem = {
+  description: string;
+  /** Full price per unit. */
+  price: { value: string; currency: string };
+  /** Final per-unit price after a discount; omitted when the buyer pays the full price. */
+  discount_price?: { value: string; currency: string };
+  quantity: number;
+};
 
 /* ------------------------------------------------------------------ */
 /* Receipt payload (hackathon MCP: required when receipt mode is on)    */
@@ -149,6 +178,10 @@ export type Capabilities = {
   canReadRefunds: boolean;
   canCreateRefund: boolean;
   canReadReceipts: boolean;
+  /** create_invoice is in tools/list (sales recovery: re-issue an invoice). */
+  canCreateInvoice: boolean;
+  /** get_invoice is in tools/list (sales recovery: track invoice payment). */
+  canReadInvoice: boolean;
   tools: string[];
   lastCheckedAt: string | null;
   lastError: string | null;
@@ -167,6 +200,8 @@ export function capabilitiesFromIntegration(integration: McpIntegration | null, 
     canReadRefunds: configured && (names.has("get_refunds") || names.has("get_refunds_list")),
     canCreateRefund: configured && names.has("create_refund"),
     canReadReceipts: configured && names.has("get_receipts"),
+    canCreateInvoice: configured && names.has("create_invoice"),
+    canReadInvoice: configured && names.has("get_invoice"),
     tools: [...names],
     lastCheckedAt: integration?.lastCheckedAt ?? null,
     lastError: integration?.lastError ?? null,
@@ -361,5 +396,53 @@ export async function mcpGetReceipts(merchantId: string, promiseId: string | nul
   const raw = await invokeTool(merchantId, promiseId, "get_receipts", { ...filters, limit: 20 });
   const parsed = ReceiptsListSchema.safeParse(raw);
   if (!parsed.success) throw new McpCallError("TOOL_ERROR", "Ответ get_receipts не соответствует схеме", raw);
+  return parsed.data;
+}
+
+/**
+ * create_invoice with exactly the fields of the live schema: amount, cart, expires_at (required), description (≤128),
+ * optional receipt. The caller computes every amount from the order terms; nothing here invents or adjusts values.
+ * A response that is not a valid invoice object is OUTCOME_UNKNOWN (the invoice may exist): never retry blindly.
+ */
+export async function mcpCreateInvoice(
+  merchantId: string,
+  promiseId: string | null,
+  input: {
+    amountValue: string;
+    currency: string;
+    description: string;
+    cart: InvoiceCartItem[];
+    expiresAt: string;
+    receipt: ReceiptPayload | null;
+  },
+): Promise<InvoiceObject> {
+  const args: Record<string, unknown> = {
+    amount: { value: input.amountValue, currency: input.currency },
+    cart: input.cart.map((c) => ({
+      description: c.description.slice(0, 128),
+      price: { value: c.price.value, currency: c.price.currency },
+      ...(c.discount_price ? { discount_price: { value: c.discount_price.value, currency: c.discount_price.currency } } : {}),
+      quantity: c.quantity,
+    })),
+    description: input.description.slice(0, 128),
+    expires_at: input.expiresAt,
+  };
+  if (input.receipt) args.receipt = input.receipt;
+  const raw = await invokeTool(merchantId, promiseId, "create_invoice", args);
+  const parsed = InvoiceObjectSchema.safeParse(raw);
+  if (!parsed.success) {
+    throw new McpCallError("OUTCOME_UNKNOWN", "Ответ create_invoice не соответствует схеме счёта", raw);
+  }
+  return parsed.data;
+}
+
+export async function mcpGetInvoice(merchantId: string, promiseId: string | null, invoiceId: string): Promise<InvoiceObject> {
+  if (invoiceId.length !== INVOICE_ID_LENGTH) {
+    throw new McpCallError("NOT_SENT", `Идентификатор счёта должен содержать ${INVOICE_ID_LENGTH} символов — запрос get_invoice не отправлен`);
+  }
+  const raw = await invokeTool(merchantId, promiseId, "get_invoice", { id: invoiceId });
+  const parsed = InvoiceObjectSchema.safeParse(raw);
+  if (!parsed.success) throw new McpCallError("TOOL_ERROR", "Ответ get_invoice не соответствует схеме счёта", raw);
+  if (parsed.data.id !== invoiceId) throw new McpCallError("TOOL_ERROR", `get_invoice вернул другой счёт (${parsed.data.id})`, raw);
   return parsed.data;
 }

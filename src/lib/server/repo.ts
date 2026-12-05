@@ -1,6 +1,6 @@
 import "server-only";
 import type { SQLInputValue } from "node:sqlite";
-import { db, json, newId, nowIso } from "./db";
+import { db, isUniqueViolation, json, newId, nowIso } from "./db";
 import type { EventSource, PaymentAttemptState, PaymentMode, PromiseStatus, SessionMode } from "@/lib/domain/types";
 import type { BuyerContact, BuyerIntent, MerchantPolicy, TenantConfig } from "@/lib/domain/schemas";
 
@@ -1145,5 +1145,352 @@ export const mcpTraces = {
   },
   forPromise(merchantId: string, promiseId: string): McpTrace[] {
     return mcpTraces.recent(merchantId, 500).filter((t) => t.promiseId === promiseId).reverse();
+  },
+};
+
+/* ================================================================== */
+/* Sales recovery: cases and their events                              */
+/* ================================================================== */
+
+/**
+ * FOUND → ANALYZED → (AWAITING_APPROVAL | WAITING | CLOSED_NO_CONTACT | ESCALATED) → INVOICE_CREATING → INVOICE_SENT →
+ * RECOVERED | INVOICE_EXPIRED, plus OUTCOME_UNKNOWN (create_invoice answer lost), INVOICE_FAILED (provider rejected it)
+ * and DISMISSED (staff closed the case).
+ */
+export const RECOVERY_CASE_STATES = [
+  "FOUND",
+  "ANALYZED",
+  "AWAITING_APPROVAL",
+  "WAITING",
+  "CLOSED_NO_CONTACT",
+  "ESCALATED",
+  "INVOICE_CREATING",
+  "INVOICE_SENT",
+  "RECOVERED",
+  "INVOICE_EXPIRED",
+  "OUTCOME_UNKNOWN",
+  "INVOICE_FAILED",
+  "DISMISSED",
+] as const;
+export type RecoveryCaseState = (typeof RECOVERY_CASE_STATES)[number];
+export type RecoveryCaseSource = "LOCAL" | "PROVIDER";
+export type RecoveryEventSource = "LIVE_MCP" | "LIVE_APP" | "LLM" | "SIMULATED" | "HUMAN" | "DEMO";
+
+export type RecoveryCase = {
+  id: string;
+  merchantId: string;
+  promiseId: string | null;
+  promiseCode: string | null;
+  source: RecoveryCaseSource;
+  /** Provider payment that revealed the unpaid order (PROVIDER cases). */
+  externalPaymentId: string | null;
+  /** Original order amount (from the order terms or the provider payment), minor units. */
+  amountMinor: number;
+  currency: string;
+  description: string;
+  state: RecoveryCaseState;
+  reason: string | null;
+  /** Stored as-is (DecisionResult / RecoveryPlan / engine info); the service owns the shapes. */
+  decision: unknown;
+  plan: unknown;
+  engine: unknown;
+  invoiceId: string | null;
+  invoiceUrl: string | null;
+  invoiceStatus: string | null;
+  invoiceAmountMinor: number | null;
+  invoiceExpiresAt: string | null;
+  /** Recovery invoices created for this case so far (also across reopens). */
+  invoiceCount: number;
+  /** When create_invoice was last sent (RECONCILE_SETTLE_MS is counted from here). */
+  invoiceRequestedAt: string | null;
+  recoveredPaymentId: string | null;
+  activeLock: string | null;
+  checkCount: number;
+  lastCheckedAt: string | null;
+  /** When the invoice link was handed to the buyer (SIMULATED: no messenger integration). */
+  sentAt: string | null;
+  error: string | null;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type RecoveryEvent = {
+  id: string;
+  merchantId: string;
+  caseId: string;
+  eventType: string;
+  source: RecoveryEventSource;
+  title: string;
+  metadata: Record<string, unknown> | null;
+  createdAt: string;
+};
+
+function mapRecoveryCase(r: Row): RecoveryCase {
+  return {
+    id: String(r.id),
+    merchantId: String(r.merchant_id),
+    promiseId: s(r.promise_id),
+    promiseCode: s(r.promise_code),
+    source: String(r.source) as RecoveryCaseSource,
+    externalPaymentId: s(r.external_payment_id),
+    amountMinor: n(r.amount_minor),
+    currency: String(r.currency),
+    description: String(r.description),
+    state: String(r.state) as RecoveryCaseState,
+    reason: s(r.reason),
+    decision: json(s(r.decision_json), null),
+    plan: json(s(r.plan_json), null),
+    engine: json(s(r.engine_json), null),
+    invoiceId: s(r.invoice_id),
+    invoiceUrl: s(r.invoice_url),
+    invoiceStatus: s(r.invoice_status),
+    invoiceAmountMinor: r.invoice_amount_minor === null ? null : n(r.invoice_amount_minor),
+    invoiceExpiresAt: s(r.invoice_expires_at),
+    invoiceCount: n(r.invoice_count),
+    invoiceRequestedAt: s(r.invoice_requested_at),
+    recoveredPaymentId: s(r.recovered_payment_id),
+    activeLock: s(r.active_lock),
+    checkCount: n(r.check_count),
+    lastCheckedAt: s(r.last_checked_at),
+    sentAt: s(r.sent_at),
+    error: s(r.error),
+    createdAt: String(r.created_at),
+    updatedAt: String(r.updated_at),
+  };
+}
+
+export type RecoveryCasePatch = Partial<{
+  state: RecoveryCaseState;
+  reason: string | null;
+  decision: unknown;
+  plan: unknown;
+  engine: unknown;
+  invoiceId: string | null;
+  invoiceUrl: string | null;
+  invoiceStatus: string | null;
+  invoiceAmountMinor: number | null;
+  invoiceExpiresAt: string | null;
+  /** +1 to invoice_count (set together with the invoice id of a newly created invoice). */
+  countInvoice: boolean;
+  recoveredPaymentId: string | null;
+  error: string | null;
+  sentAt: string | null;
+  markChecked: boolean;
+  releaseLock: boolean;
+}>;
+
+export type NewRecoveryCase = {
+  merchantId: string;
+  promiseId: string | null;
+  promiseCode: string | null;
+  source: RecoveryCaseSource;
+  externalPaymentId: string | null;
+  amountMinor: number;
+  currency: string;
+  description: string;
+};
+
+function placeholders(count: number): string {
+  return Array.from({ length: count }, () => "?").join(", ");
+}
+
+export const recoveryCases = {
+  get(merchantId: string, id: string): RecoveryCase | null {
+    const r = one("SELECT * FROM recovery_cases WHERE merchant_id = ? AND id = ?", merchantId, id);
+    return r ? mapRecoveryCase(r) : null;
+  },
+  list(merchantId: string, limit = 200): RecoveryCase[] {
+    return all("SELECT * FROM recovery_cases WHERE merchant_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?", merchantId, limit).map(
+      mapRecoveryCase,
+    );
+  },
+  listByStates(merchantId: string, states: readonly RecoveryCaseState[]): RecoveryCase[] {
+    if (states.length === 0) return [];
+    return all(
+      `SELECT * FROM recovery_cases WHERE merchant_id = ? AND state IN (${placeholders(states.length)}) ORDER BY created_at, rowid`,
+      merchantId,
+      ...states,
+    ).map(mapRecoveryCase);
+  },
+  forPromise(merchantId: string, promiseId: string): RecoveryCase[] {
+    return all("SELECT * FROM recovery_cases WHERE merchant_id = ? AND promise_id = ? ORDER BY created_at, rowid", merchantId, promiseId).map(
+      mapRecoveryCase,
+    );
+  },
+  findByPromiseCode(merchantId: string, promiseCode: string): RecoveryCase | null {
+    const r = one("SELECT * FROM recovery_cases WHERE merchant_id = ? AND promise_code = ?", merchantId, promiseCode);
+    return r ? mapRecoveryCase(r) : null;
+  },
+  findByExternalPaymentId(merchantId: string, externalPaymentId: string): RecoveryCase | null {
+    const r = one("SELECT * FROM recovery_cases WHERE merchant_id = ? AND external_payment_id = ? ORDER BY created_at LIMIT 1", merchantId, externalPaymentId);
+    return r ? mapRecoveryCase(r) : null;
+  },
+  /** Deliberately across tenants: a provider invoice belongs to one case only (DB backstop: UNIQUE index). */
+  findByInvoiceId(invoiceId: string): RecoveryCase | null {
+    const r = one("SELECT * FROM recovery_cases WHERE invoice_id = ?", invoiceId);
+    return r ? mapRecoveryCase(r) : null;
+  },
+  /**
+   * New case in state FOUND. Throws a UNIQUE violation if the order (merchant + promise code) or the unmatched
+   * provider payment already has a case — use insertIfAbsent() for scans.
+   */
+  insert(c: NewRecoveryCase): RecoveryCase {
+    const id = newId();
+    const now = nowIso();
+    run(
+      `INSERT INTO recovery_cases (id, merchant_id, promise_id, promise_code, source, external_payment_id, amount_minor, currency, description, state, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'FOUND', ?, ?)`,
+      id,
+      c.merchantId,
+      c.promiseId,
+      c.promiseCode,
+      c.source,
+      c.externalPaymentId,
+      c.amountMinor,
+      c.currency,
+      c.description,
+      now,
+      now,
+    );
+    return recoveryCases.get(c.merchantId, id)!;
+  },
+  /** Scan helper: returns the existing case for this order / provider payment instead of creating a duplicate. */
+  insertIfAbsent(c: NewRecoveryCase): { case: RecoveryCase; created: boolean } {
+    const existing =
+      (c.promiseCode ? recoveryCases.findByPromiseCode(c.merchantId, c.promiseCode) : null) ??
+      (!c.promiseCode && c.externalPaymentId ? recoveryCases.findByExternalPaymentId(c.merchantId, c.externalPaymentId) : null);
+    if (existing) return { case: existing, created: false };
+    return { case: recoveryCases.insert(c), created: true };
+  },
+  /**
+   * Compare-and-set update: applies only while the case is still in `expected` (one state or any of several;
+   * null = any state). Returns whether the row changed.
+   */
+  update(merchantId: string, id: string, expected: RecoveryCaseState | readonly RecoveryCaseState[] | null, patch: RecoveryCasePatch): boolean {
+    const sets: string[] = [];
+    const vals: SQLInputValue[] = [];
+    const set = (column: string, value: SQLInputValue) => {
+      sets.push(`${column} = ?`);
+      vals.push(value);
+    };
+    const jsonOrNull = (v: unknown) => (v === undefined || v === null ? null : JSON.stringify(v));
+    if (patch.state) set("state", patch.state);
+    if ("reason" in patch) set("reason", patch.reason ?? null);
+    if ("decision" in patch) set("decision_json", jsonOrNull(patch.decision));
+    if ("plan" in patch) set("plan_json", jsonOrNull(patch.plan));
+    if ("engine" in patch) set("engine_json", jsonOrNull(patch.engine));
+    if ("invoiceId" in patch) set("invoice_id", patch.invoiceId ?? null);
+    if ("invoiceUrl" in patch) set("invoice_url", patch.invoiceUrl ?? null);
+    if ("invoiceStatus" in patch) set("invoice_status", patch.invoiceStatus ?? null);
+    if ("invoiceAmountMinor" in patch) set("invoice_amount_minor", patch.invoiceAmountMinor ?? null);
+    if ("invoiceExpiresAt" in patch) set("invoice_expires_at", patch.invoiceExpiresAt ?? null);
+    if (patch.countInvoice) sets.push("invoice_count = invoice_count + 1");
+    if ("recoveredPaymentId" in patch) set("recovered_payment_id", patch.recoveredPaymentId ?? null);
+    if ("error" in patch) set("error", patch.error ?? null);
+    if ("sentAt" in patch) set("sent_at", patch.sentAt ?? null);
+    if (patch.markChecked) {
+      sets.push("check_count = check_count + 1");
+      set("last_checked_at", nowIso());
+    }
+    if (patch.releaseLock) sets.push("active_lock = NULL");
+    set("updated_at", nowIso());
+    let where = "merchant_id = ? AND id = ?";
+    const whereVals: SQLInputValue[] = [merchantId, id];
+    if (expected !== null) {
+      const states: readonly RecoveryCaseState[] = typeof expected === "string" ? [expected] : expected;
+      if (states.length === 0) return false;
+      where += ` AND state IN (${placeholders(states.length)})`;
+      whereVals.push(...states);
+    }
+    const res = run(`UPDATE recovery_cases SET ${sets.join(", ")} WHERE ${where}`, ...vals, ...whereVals);
+    return Number(res.changes) === 1;
+  },
+  /**
+   * Take the create_invoice lock: state → INVOICE_CREATING, active_lock = promise id (or case id), invoice_requested_at = now.
+   * Succeeds only from one of `fromStates` and while no lock is held, so two concurrent approvals produce one
+   * create_invoice at most. Returns false if another request got there first.
+   */
+  beginInvoice(merchantId: string, id: string, fromStates: readonly RecoveryCaseState[]): boolean {
+    if (fromStates.length === 0) return false;
+    const now = nowIso();
+    try {
+      const res = run(
+        `UPDATE recovery_cases
+            SET state = 'INVOICE_CREATING', active_lock = COALESCE(promise_id, id), invoice_requested_at = ?, error = NULL, updated_at = ?
+          WHERE merchant_id = ? AND id = ? AND active_lock IS NULL AND state IN (${placeholders(fromStates.length)})`,
+        now,
+        now,
+        merchantId,
+        id,
+        ...fromStates,
+      );
+      return Number(res.changes) === 1;
+    } catch (e) {
+      // Another case of the same order holds the lock.
+      if (isUniqueViolation(e)) return false;
+      throw e;
+    }
+  },
+  /**
+   * Explicit reopen of a closed case (e.g. INVOICE_EXPIRED → FOUND for a new analysis). Clears the analysis and the
+   * current invoice fields; invoice_count and the event history are kept, so policy still sees earlier invoices.
+   */
+  reopen(merchantId: string, id: string, fromStates: readonly RecoveryCaseState[]): boolean {
+    if (fromStates.length === 0) return false;
+    const res = run(
+      `UPDATE recovery_cases
+          SET state = 'FOUND', reason = NULL, decision_json = NULL, plan_json = NULL, engine_json = NULL,
+              invoice_id = NULL, invoice_url = NULL, invoice_status = NULL, invoice_amount_minor = NULL, invoice_expires_at = NULL,
+              invoice_requested_at = NULL, recovered_payment_id = NULL, active_lock = NULL, sent_at = NULL, error = NULL,
+              check_count = 0, last_checked_at = NULL, updated_at = ?
+        WHERE merchant_id = ? AND id = ? AND state IN (${placeholders(fromStates.length)})`,
+      nowIso(),
+      merchantId,
+      id,
+      ...fromStates,
+    );
+    return Number(res.changes) === 1;
+  },
+};
+
+function mapRecoveryEvent(r: Row): RecoveryEvent {
+  return {
+    id: String(r.id),
+    merchantId: String(r.merchant_id),
+    caseId: String(r.case_id),
+    eventType: String(r.event_type),
+    source: String(r.source) as RecoveryEventSource,
+    title: String(r.title),
+    metadata: json(s(r.metadata_json), null),
+    createdAt: String(r.created_at),
+  };
+}
+
+export const recoveryEvents = {
+  add(e: { merchantId: string; caseId: string; eventType: string; source: RecoveryEventSource; title: string; metadata?: Record<string, unknown> | null; createdAt?: string }): RecoveryEvent {
+    const id = newId();
+    run(
+      `INSERT INTO recovery_events (id, merchant_id, case_id, event_type, source, title, metadata_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      id,
+      e.merchantId,
+      e.caseId,
+      e.eventType,
+      e.source,
+      e.title,
+      e.metadata ? JSON.stringify(e.metadata) : null,
+      e.createdAt ?? nowIso(),
+    );
+    return mapRecoveryEvent(one("SELECT * FROM recovery_events WHERE id = ?", id)!);
+  },
+  forCase(merchantId: string, caseId: string): RecoveryEvent[] {
+    return all("SELECT * FROM recovery_events WHERE merchant_id = ? AND case_id = ? ORDER BY created_at, rowid", merchantId, caseId).map(
+      mapRecoveryEvent,
+    );
+  },
+  recent(merchantId: string, limit = 50): RecoveryEvent[] {
+    return all("SELECT * FROM recovery_events WHERE merchant_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?", merchantId, limit).map(
+      mapRecoveryEvent,
+    );
   },
 };

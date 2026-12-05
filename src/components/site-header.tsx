@@ -27,6 +27,7 @@ const NAV = [
   { href: "/shop", label: "Обычный магазин" },
   { href: "/assistant", label: "AI-ассистент" },
   { href: "/merchant", label: "Mission Control" },
+  { href: "/merchant/recovery", label: "Возврат продаж" },
   { href: "/merchant/setup", label: "Подключение" },
   { href: "/merchant/analytics", label: "Аналитика" },
   { href: "/demo", label: "Демо-сценарий" },

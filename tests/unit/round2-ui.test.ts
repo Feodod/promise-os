@@ -35,6 +35,8 @@ function caps(over: Partial<PromiseView["capabilities"]>): PromiseView["capabili
     canReadRefunds: true,
     canCreateRefund: true,
     canReadReceipts: false,
+    canCreateInvoice: false,
+    canReadInvoice: false,
     tools: ["create_payment", "get_payment"],
     lastCheckedAt: null,
     lastError: null,

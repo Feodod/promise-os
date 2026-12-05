@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { RecoveryPolicySchema } from "./sales-recovery";
 
 /* ------------------------------------------------------------------ */
 /* LLM structured outputs                                              */
@@ -106,6 +107,8 @@ export const TenantConfigSchema = z.strictObject({
     baselineMode: z.boolean(),
     demoOrdersWithoutPayment: z.boolean(),
   }),
+  /** Sales Recovery policy; absent → DEFAULT_RECOVERY_POLICY (see domain/sales-recovery.ts). */
+  salesRecovery: RecoveryPolicySchema.optional(),
 });
 export type TenantConfig = z.infer<typeof TenantConfigSchema>;
 
