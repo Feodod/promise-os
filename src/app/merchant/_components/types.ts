@@ -38,7 +38,7 @@ export type Overview = {
 
 export type McpStatusResponse = { capabilities: Capabilities; tools: DiscoveredTool[]; tenant: TenantSummary };
 
-/** One payment as returned by MCP get_payments_list (loose object: extra provider fields are kept). */
+/** One payment as returned by MCP get_payments (loose object: extra provider fields are kept). */
 export type ProviderPayment = {
   id: string;
   status: string;

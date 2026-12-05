@@ -86,7 +86,7 @@ describe("I11: second tenant (bakery-demo)", () => {
     const florist = await ensureDiscovery("florist-demo");
     expect(florist.configured).toBe(true);
     expect(florist.liveCheckout).toBe(true);
-    expect(florist.tools.sort()).toEqual(["create_payment", "create_refund", "get_payment", "get_payments_list", "get_receipts", "get_refund", "get_refunds_list"]);
+    expect(florist.tools.sort()).toEqual(["create_payment", "create_refund", "get_payment", "get_payments", "get_receipts", "get_refund", "get_refunds"]);
   });
 
   it("works with its own catalog and never offers florist items; checkout is unavailable", async () => {

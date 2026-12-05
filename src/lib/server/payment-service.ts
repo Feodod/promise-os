@@ -255,7 +255,7 @@ export async function refreshPayment(merchant: Merchant, promiseId: string, opts
 }
 
 /**
- * Reconcile a lost create_payment response via get_payments_list: match by the unique Promise code
+ * Reconcile a lost create_payment response via get_payments: match by the unique Promise code
  * in the description + exact amount within the time window. Ambiguity → staff.
  */
 export async function reconcileUnknown(merchant: Merchant, promiseId: string): Promise<"ADOPTED" | "NOT_FOUND" | "AMBIGUOUS" | "UNAVAILABLE"> {
@@ -264,7 +264,7 @@ export async function reconcileUnknown(merchant: Merchant, promiseId: string): P
   if (!promise || !attempt || attempt.attemptState !== "OUTCOME_UNKNOWN") return "NOT_FOUND";
   const caps = await ensureDiscovery(merchant.id);
   if (!caps.canListPayments) {
-    event(merchant, promise, "reconcile_unavailable", "LIVE_APP", "get_payments_list недоступен — сверку выполнит сотрудник");
+    event(merchant, promise, "reconcile_unavailable", "LIVE_APP", "Список платежей (get_payments) недоступен — сверку выполнит сотрудник");
     return "UNAVAILABLE";
   }
   const sent = Date.parse(attempt.sentAt ?? attempt.createdAt);
@@ -290,7 +290,7 @@ export async function reconcileUnknown(merchant: Merchant, promiseId: string): P
       rawResponse: p,
       error: null,
     });
-    event(merchant, promise, "reconciled", "LIVE_MCP", `Сверка get_payments_list: найден ровно один платёж ${p.id} с кодом ${promise.code}`);
+    event(merchant, promise, "reconciled", "LIVE_MCP", `Сверка get_payments: найден ровно один платёж ${p.id} с кодом ${promise.code}`);
     return "ADOPTED";
   }
   if (matches.length > 1) {

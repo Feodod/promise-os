@@ -192,7 +192,7 @@ describe("I8: refunds only with staff approval", () => {
     expect(fake.callsOf("create_refund")[1].args.amount).toEqual({ value: "2500.00", currency: "RUB" });
   });
 
-  it("provider already shows refunds (get_refunds_list) → new refund blocked, no create_refund", async () => {
+  it("provider already shows refunds (get_refunds) → new refund blocked, no create_refund", async () => {
     const m = merchant();
     const p = await paidPromise(m, fake);
     const payment = [...fake.payments.values()][0];
@@ -220,7 +220,7 @@ describe("I8: refunds only with staff approval", () => {
   });
 
   it("no create_refund in tools/list → MANUAL, no MCP refund call", async () => {
-    resetWorld(fake, { tools: ["create_payment", "get_payment", "get_payments_list", "get_receipts"] });
+    resetWorld(fake, { tools: ["create_payment", "get_payment", "get_payments", "get_receipts"] });
     const m = merchant();
     const p = await paidPromise(m, fake);
     const r = requestRefund(m, p.id, 350_000, "передумал", "Покупатель");

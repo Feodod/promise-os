@@ -14,8 +14,8 @@ import type { McpConnectionConfig, TransportFactory } from "@/lib/server/mcp/cli
 export const ALL_FAKE_TOOLS = [
   "create_payment",
   "get_payment",
-  "get_payments_list",
-  "get_refunds_list",
+  "get_payments",
+  "get_refunds",
   "create_refund",
   "get_refund",
   "get_receipts",
@@ -24,7 +24,7 @@ export type FakeToolName = (typeof ALL_FAKE_TOOLS)[number];
 
 /**
  * - hang:               never answers (client times out); nothing is created.
- * - hang_after_create:  creates the payment on the "YooKassa side" (hidden from get_payments_list
+ * - hang_after_create:  creates the payment on the "YooKassa side" (hidden from get_payments
  *                       until revealHidden()) and never answers — the classic lost-response case.
  * - is_error:           answers with isError: true (provider rejected the request).
  * - wrong_amount:       answers with an amount 1.00 higher than requested / stored.
@@ -251,8 +251,8 @@ export class FakeYooKassaMcp {
       return this.ok(out);
     });
 
-    register("get_payments_list", "Список платежей", async (args, signal) => {
-      const failure = this.takeFailure("get_payments_list");
+    register("get_payments", "Список платежей", async (args, signal) => {
+      const failure = this.takeFailure("get_payments");
       if (failure === "hang") return this.hang(signal);
       if (failure === "is_error") return this.error("internal", "temporary failure");
       const gte = typeof args.created_at_gte === "string" ? Date.parse(args.created_at_gte) : -Infinity;
@@ -293,8 +293,8 @@ export class FakeYooKassaMcp {
       return r ? this.ok(r) : this.error("not_found", "refund not found");
     });
 
-    register("get_refunds_list", "Список возвратов", async (args) => {
-      const failure = this.takeFailure("get_refunds_list");
+    register("get_refunds", "Список возвратов", async (args) => {
+      const failure = this.takeFailure("get_refunds");
       if (failure === "is_error") return this.error("internal", "temporary failure");
       const items = [...this.refunds.values()].filter((r) => (typeof args.payment_id === "string" ? r.payment_id === args.payment_id : true));
       return this.ok({ type: "list", items, next_cursor: null });

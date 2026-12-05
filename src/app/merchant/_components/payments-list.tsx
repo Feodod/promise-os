@@ -15,7 +15,7 @@ function providerStatusStyle(status: string): string {
   return "bg-slate-100 text-slate-700";
 }
 
-/** Staff view of the connected YooKassa shop via MCP get_payments_list, with cursor paging. */
+/** Staff view of the connected YooKassa shop via MCP get_payments, with cursor paging. */
 export function PaymentsList({ tz }: { tz: string }) {
   const [data, setData] = useState<PaymentsListResponse | null>(null);
   /** Cursors used to reach the current page; empty = first page. */
@@ -54,7 +54,7 @@ export function PaymentsList({ tz }: { tz: string }) {
     <Card
       title={
         <span className="flex flex-wrap items-center gap-2">
-          Платежи в ЮKassa (get_payments_list) <SourceBadge source="LIVE_MCP" />
+          Платежи в ЮKassa (get_payments) <SourceBadge source="LIVE_MCP" />
         </span>
       }
       actions={

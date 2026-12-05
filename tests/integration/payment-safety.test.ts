@@ -163,7 +163,7 @@ describe("I4: lost create_payment response", () => {
     expect(r.payment.confirmationUrl).toBeNull();
     expect(r.promise.status).toBe("PAYMENT_PENDING");
     // Immediate reconciliation ran but the payment is not yet visible in the list.
-    expect(fake.count("get_payments_list")).toBe(1);
+    expect(fake.count("get_payments")).toBe(1);
     expect(timeline.forPromise(m.id, p.id).map((e) => e.eventType)).toEqual(expect.arrayContaining(["payment_outcome_unknown", "reconcile_not_found"]));
 
     // Buyer clicks "pay" again: the lock holds, no second create_payment.
@@ -347,7 +347,7 @@ describe("I6: terms changed after the Promise was shown", () => {
 
 describe("I9: tool missing from tools/list", () => {
   it("no create_payment → 409 LIVE_CHECKOUT_UNAVAILABLE, nothing reserved, nothing paid", async () => {
-    resetWorld(fake, { tools: ["get_payment", "get_payments_list", "get_refunds_list", "get_receipts"] });
+    resetWorld(fake, { tools: ["get_payment", "get_payments", "get_refunds", "get_receipts"] });
     const m = merchant();
     const p = await approvedPromise(m);
     const err = await expectApiError(startPayment(m, p.id), "LIVE_CHECKOUT_UNAVAILABLE", 409);

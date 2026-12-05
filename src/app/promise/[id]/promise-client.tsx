@@ -646,7 +646,7 @@ function StaffPanel({
         {unresolvedPaymentState && (
           <div className="rounded-lg border border-rose-200 bg-rose-50 p-2">
             <div className="text-xs font-semibold text-rose-800">Сверка платежа: {unresolvedPaymentState}</div>
-            <p className="mt-1 text-xs text-rose-800">Проверьте платёж в ЛК ЮKassa или через get_payments_list (Mission Control). Повтор create_payment заблокирован.</p>
+            <p className="mt-1 text-xs text-rose-800">Проверьте платёж в ЛК ЮKassa или через список платежей get_payments (Mission Control). Повтор create_payment заблокирован.</p>
             <div className="mt-2 flex flex-wrap gap-2">
               <Button
                 variant="secondary"

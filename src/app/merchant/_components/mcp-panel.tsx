@@ -33,8 +33,8 @@ function CapabilityFlags({ caps }: { caps: Capabilities }) {
     <div className="flex flex-wrap gap-1">
       <Flag on={caps.liveCheckout}>оплата (create_payment + get_payment)</Flag>
       <Flag on={caps.canCheckStatus}>get_payment</Flag>
-      <Flag on={caps.canListPayments}>get_payments_list</Flag>
-      <Flag on={caps.canReadRefunds}>get_refunds_list</Flag>
+      <Flag on={caps.canListPayments}>get_payments</Flag>
+      <Flag on={caps.canReadRefunds}>get_refunds</Flag>
       <Flag on={caps.canCreateRefund}>create_refund</Flag>
       <Flag on={caps.canReadReceipts}>get_receipts</Flag>
     </div>

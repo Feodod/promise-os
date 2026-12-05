@@ -12,8 +12,12 @@ import { callTool, discoverTools, McpCallError, type McpConnectionConfig } from 
 export const ALLOWED_TOOLS = [
   "create_payment",
   "get_payment",
+  // List tools: the live hackathon server names them get_payments / get_refunds;
+  // older docs call them get_payments_list / get_refunds_list. We use whichever tools/list reports.
+  "get_payments",
   "get_payments_list",
   "get_refund",
+  "get_refunds",
   "get_refunds_list",
   "create_refund",
   "get_receipts",
@@ -159,8 +163,8 @@ export function capabilitiesFromIntegration(integration: McpIntegration | null, 
     status: integration?.connectionStatus ?? "NOT_CONFIGURED",
     liveCheckout: configured && healthy && names.has("create_payment") && names.has("get_payment"),
     canCheckStatus: configured && names.has("get_payment"),
-    canListPayments: configured && names.has("get_payments_list"),
-    canReadRefunds: configured && names.has("get_refunds_list"),
+    canListPayments: configured && (names.has("get_payments") || names.has("get_payments_list")),
+    canReadRefunds: configured && (names.has("get_refunds") || names.has("get_refunds_list")),
     canCreateRefund: configured && names.has("create_refund"),
     canReadReceipts: configured && names.has("get_receipts"),
     tools: [...names],
@@ -304,25 +308,35 @@ export async function mcpGetPayment(merchantId: string, promiseId: string | null
   return parsed.data;
 }
 
-export async function mcpListPayments(
-  merchantId: string,
-  filters: { created_at_gte?: string; created_at_lte?: string; status?: string; payment_method?: string; limit?: number; next_cursor?: string },
-) {
+/** Pick the list tool name the connected server actually exposes. */
+async function listToolName(merchantId: string, current: AllowedTool, legacy: AllowedTool): Promise<AllowedTool> {
+  const caps = await ensureDiscovery(merchantId);
+  return caps.tools.includes(current) ? current : legacy;
+}
+
+function listArgs(filters: Record<string, string | number | undefined>): Record<string, unknown> {
   const args: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(filters)) if (v !== undefined && v !== "") args[k] = v;
   if (args.limit !== undefined) args.limit = Math.min(100, Math.max(1, Number(args.limit)));
-  const raw = await invokeTool(merchantId, null, "get_payments_list", args);
+  return args;
+}
+
+export async function mcpListPayments(
+  merchantId: string,
+  filters: { created_at_gte?: string; created_at_lte?: string; status?: string; payment_method?: string; limit?: number; cursor?: string },
+) {
+  const tool = await listToolName(merchantId, "get_payments", "get_payments_list");
+  const raw = await invokeTool(merchantId, null, tool, listArgs(filters));
   const parsed = PaymentsListSchema.safeParse(raw);
-  if (!parsed.success) throw new McpCallError("TOOL_ERROR", "Ответ get_payments_list не соответствует схеме", raw);
+  if (!parsed.success) throw new McpCallError("TOOL_ERROR", `Ответ ${tool} не соответствует схеме`, raw);
   return parsed.data;
 }
 
-export async function mcpListRefunds(merchantId: string, promiseId: string | null, filters: { payment_id?: string; limit?: number; next_cursor?: string }) {
-  const args: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(filters)) if (v !== undefined && v !== "") args[k] = v;
-  const raw = await invokeTool(merchantId, promiseId, "get_refunds_list", args);
+export async function mcpListRefunds(merchantId: string, promiseId: string | null, filters: { payment_id?: string; limit?: number; cursor?: string }) {
+  const tool = await listToolName(merchantId, "get_refunds", "get_refunds_list");
+  const raw = await invokeTool(merchantId, promiseId, tool, listArgs(filters));
   const parsed = RefundsListSchema.safeParse(raw);
-  if (!parsed.success) throw new McpCallError("TOOL_ERROR", "Ответ get_refunds_list не соответствует схеме", raw);
+  if (!parsed.success) throw new McpCallError("TOOL_ERROR", `Ответ ${tool} не соответствует схеме`, raw);
   return parsed.data;
 }
 

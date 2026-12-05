@@ -12,7 +12,7 @@ Route handlers (src/app/api/**)  — тонкие обёртки: валидац
    ├─ agent/assistant.ts        LLM: intent → (уточнение) → поиск в каталоге → LLM: ранжирование
    ├─ agent/catalog-search.ts   детерминированный поиск: категория, остатки, запреты, бюджет, ETA
    ├─ promise-service.ts        условия, версия + хеш, согласие, пересборка при изменении каталога
-   ├─ payment-service.ts        create_payment / get_payment / сверка get_payments_list
+   ├─ payment-service.ts        create_payment / get_payment / сверка get_payments
    ├─ fulfillment.ts            мониторинг, демо-адаптер доставки, Policy Engine + LLM-рекомендация
    ├─ refund-service.ts         запрос → одобрение сотрудника → create_refund
    ├─ mcp/client.ts             MCP SDK (Streamable HTTP), классификация ошибок
@@ -37,7 +37,7 @@ SQLite (node:sqlite, WAL)  — merchants, catalog, promises, payments, refunds, 
 ## Платёж: защита от дублей и потерянных ответов
 
 1. Перед вызовом MCP в транзакции создаётся попытка оплаты с `active_lock = promiseId` (UNIQUE). Второй клик получает уже существующую попытку.
-2. Если `create_payment` упал по таймауту или обрыву соединения, исход неизвестен (**OUTCOME_UNKNOWN**). Блокировка сохраняется, повторный вызов не делается. Сверка идёт через `get_payments_list` в окне времени, по коду `PO-…` в описании и сумме:
+2. Если `create_payment` упал по таймауту или обрыву соединения, исход неизвестен (**OUTCOME_UNKNOWN**). Блокировка сохраняется, повторный вызов не делается. Сверка идёт через `get_payments` в окне времени, по коду `PO-…` в описании и сумме:
    - найден ровно один платёж — он привязывается к заказу;
    - найдено несколько — ручная сверка (MANUAL_REVIEW) сотрудником.
 3. Если сумма, валюта или описание в ответе не совпадают с условиями, попытка получает статус **MISMATCH** и уходит сотруднику. Заказ при этом не оплачен.

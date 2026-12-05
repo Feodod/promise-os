@@ -103,7 +103,7 @@ export async function staffDecideRefund(merchant: Merchant, refundId: string, de
       const providerRefunded = list.items.filter((i) => i.status !== "canceled").reduce((s, i) => s + amountValueToMinor(String(i.amount.value)), 0);
       if (providerRefunded + refund.amountMinor > payment.amountMinor) {
         refunds.update(merchant.id, refundId, "REQUESTED", { state: "FAILED", decidedBy: "staff", error: "Сумма возвратов превысит сумму платежа", releaseLock: true });
-        ev(merchant, refund.promiseId, "refund_blocked", "LIVE_MCP", `get_refunds_list: уже возвращено ${formatMoney(providerRefunded)} — новый возврат превысит платёж`);
+        ev(merchant, refund.promiseId, "refund_blocked", "LIVE_MCP", `get_refunds: уже возвращено ${formatMoney(providerRefunded)} — новый возврат превысит платёж`);
         return refunds.get(merchant.id, refundId)!;
       }
     } catch {
@@ -129,7 +129,7 @@ export async function staffDecideRefund(merchant: Merchant, refundId: string, de
     const err = e instanceof McpCallError ? e : new McpCallError("OUTCOME_UNKNOWN", String(e));
     if (err.kind === "OUTCOME_UNKNOWN") {
       refunds.update(merchant.id, refundId, "APPROVED_SENDING", { state: "OUTCOME_UNKNOWN", error: err.message, raw: err.providerPayload ?? null });
-      ev(merchant, refund.promiseId, "refund_unknown", "LIVE_APP", `Ответ create_refund потерян — повтор заблокирован, проверьте get_refunds_list/ЛК`);
+      ev(merchant, refund.promiseId, "refund_unknown", "LIVE_APP", `Ответ create_refund потерян — повтор заблокирован, проверьте get_refunds или ЛК`);
     } else {
       refunds.update(merchant.id, refundId, "APPROVED_SENDING", { state: "FAILED", error: err.message, raw: err.providerPayload ?? null, releaseLock: true });
       ev(merchant, refund.promiseId, "refund_failed", err.kind === "TOOL_ERROR" ? "LIVE_MCP" : "LIVE_APP", `Возврат не создан (${err.kind}): ${err.message}`);
