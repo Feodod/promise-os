@@ -1,0 +1,34 @@
+# deps
+/node_modules
+/.pnp
+.pnp.*
+.yarn/*
+
+# testing
+/coverage
+/playwright-report
+/test-results
+
+# next.js
+/.next/
+/out/
+/build
+/dist
+next-env.d.ts
+*.tsbuildinfo
+
+# local data (SQLite DB, generated session secret)
+/.data/
+
+# env files — never commit secrets
+.env
+.env.*
+!.env.example
+
+# misc
+.DS_Store
+*.pem
+*.key
+*.log
+npm-debug.log*
+.vercel
