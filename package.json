@@ -13,7 +13,6 @@
     "eval:recovery": "node --conditions=react-server --import tsx scripts/eval-recovery.mts"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "^1.17.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "next": "16.5.0",
     "react": "19.3.1",

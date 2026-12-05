@@ -1,6 +1,4 @@
 import "server-only";
-import Anthropic from "@anthropic-ai/sdk";
-import { betaZodOutputFormat } from "@anthropic-ai/sdk/helpers/beta/zod";
 import { z } from "zod";
 import { env } from "../env";
 import { mockStructured } from "./mock";
@@ -21,7 +19,7 @@ export type StructuredRequest<T> = {
 export type LlmUsage = { inputTokens: number | null; outputTokens: number | null };
 
 export interface LlmProvider {
-  id: "anthropic" | "openai-compatible" | "mock";
+  id: "openai-compatible" | "mock";
   model: string;
   structured<T>(req: StructuredRequest<T>): Promise<T>;
   /** Same as structured(), plus token usage (optional so that test fakes need not implement it). */
@@ -48,84 +46,8 @@ export class LlmError extends Error {
   }
 }
 
-const DEFAULT_ANTHROPIC_MODEL = "claude-opus-5-5";
-// Models that accept the server-side refusal fallback beta.
-const FALLBACK_CAPABLE = new Set(["claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5", "claude-fable-5-2", "claude-fable-5-1"]);
-
-class AnthropicProvider implements LlmProvider {
-  id = "anthropic" as const;
-  private client: Anthropic;
-  constructor(public model: string) {
-    const e = env();
-    this.client = new Anthropic({
-      // Explicit key if given; otherwise the SDK resolves ANTHROPIC_API_KEY or an `ant auth login` profile.
-      ...(e.LLM_API_KEY ? { apiKey: e.LLM_API_KEY } : {}),
-      baseURL: e.LLM_BASE_URL ?? "https://api.anthropic.com",
-      timeout: e.LLM_TIMEOUT_MS,
-      maxRetries: 1,
-    });
-  }
-
-  async structured<T>(req: StructuredRequest<T>): Promise<T> {
-    return (await this.structuredWithUsage(req)).data;
-  }
-
-  async structuredWithUsage<T>(req: StructuredRequest<T>): Promise<{ data: T; usage: LlmUsage }> {
-    try {
-      const useFallbacks = FALLBACK_CAPABLE.has(this.model);
-      // The SDK parses every text block with format.parse and throws on refusal text or output cut off by
-      // max_tokens before stop_reason can be inspected. Make parsing lenient (null on failure) so the
-      // stop_reason checks below run first; the result is still Zod-validated afterwards.
-      const format = betaZodOutputFormat(req.schema as z.ZodType);
-      const lenientFormat: typeof format = {
-        ...format,
-        parse: (content: string) => {
-          try {
-            return format.parse(content);
-          } catch {
-            return null;
-          }
-        },
-      };
-      const response = await this.client.beta.messages.parse({
-        model: this.model,
-        max_tokens: req.maxTokens ?? 16000,
-        system: req.system,
-        messages: req.messages,
-        // Low effort: short extraction/ranking tasks in an interactive storefront.
-        output_config: { format: lenientFormat, effort: "low" },
-        ...(useFallbacks ? { betas: ["server-side-fallback-2026-07-01"], fallbacks: "default" as const } : {}),
-      });
-      if (response.stop_reason === "refusal") {
-        throw new LlmError("REFUSAL", "Модель отказалась обработать запрос");
-      }
-      if (response.stop_reason === "max_tokens") {
-        throw new LlmError("INVALID_OUTPUT", "Ответ модели обрезан по max_tokens");
-      }
-      if (response.parsed_output === null || response.parsed_output === undefined) {
-        throw new LlmError("INVALID_OUTPUT", "Ответ модели не является JSON по заданной схеме");
-      }
-      const parsed = req.schema.safeParse(response.parsed_output);
-      if (!parsed.success) throw new LlmError("INVALID_OUTPUT", "Ответ модели не прошёл Zod-валидацию");
-      const u = response.usage as { input_tokens?: unknown; output_tokens?: unknown } | undefined;
-      return { data: parsed.data, usage: { inputTokens: tokenCount(u?.input_tokens), outputTokens: tokenCount(u?.output_tokens) } };
-    } catch (e) {
-      if (e instanceof LlmError) throw e;
-      // Safety net if the SDK still throws its own structured-output parse error (no stop_reason available then).
-      if (e instanceof Anthropic.AnthropicError && !(e instanceof Anthropic.APIError) && /Failed to parse structured output/i.test(e.message)) {
-        throw new LlmError("INVALID_OUTPUT", "Ответ модели не разобран по схеме (возможен отказ модели или обрезка по max_tokens)");
-      }
-      if (e instanceof Anthropic.APIConnectionTimeoutError) throw new LlmError("TIMEOUT", "LLM не ответила вовремя");
-      if (e instanceof Anthropic.AuthenticationError) throw new LlmError("NOT_CONFIGURED", "LLM: неверный ключ API");
-      if (e instanceof Anthropic.RateLimitError) throw new LlmError("PROVIDER_ERROR", "LLM: превышен лимит запросов");
-      if (e instanceof Anthropic.APIError) throw new LlmError("PROVIDER_ERROR", `LLM API ${e.status ?? ""}: ${e.message}`);
-      throw new LlmError("PROVIDER_ERROR", e instanceof Error ? e.message : String(e));
-    }
-  }
-}
-
 /**
- * Generic OpenAI-compatible chat completions endpoint (e.g. a provider available to the team in RU).
+ * Generic OpenAI-compatible chat completions endpoint: local Ollama (default) or any provider available in RU.
  * Tries JSON-schema mode first, then falls back to JSON-object mode; output is always Zod-validated.
  */
 class OpenAiCompatibleProvider implements LlmProvider {
@@ -243,10 +165,6 @@ export function mockProvider(): LlmProvider {
 export function llm(): LlmStatus {
   const e = env();
   switch (e.LLM_PROVIDER) {
-    case "anthropic": {
-      const model = e.LLM_MODEL ?? DEFAULT_ANTHROPIC_MODEL;
-      return { status: "LIVE", provider: new AnthropicProvider(model), label: `LIVE LLM · Anthropic · ${model}` };
-    }
     case "openai-compatible": {
       if (!e.LLM_BASE_URL || !e.LLM_API_KEY || !e.LLM_MODEL) {
         return { status: "MISSING", provider: null, label: "LLM MISSING: для openai-compatible нужны LLM_BASE_URL, LLM_API_KEY, LLM_MODEL" };

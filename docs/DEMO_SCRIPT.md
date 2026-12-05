@@ -2,7 +2,7 @@
 
 Подготовка:
 
-1. `.env` с LLM-провайдером (локальная Ollama `qwen3.5:9b-q8_0` или `anthropic`, см. README) и `YOOKASSA_MCP_TOKEN` от `@yookassa_hack_dev_bot`. Для Ollama заранее отправьте один запрос в чат, чтобы модель загрузилась в видеопамять.
+1. `.env` с LLM-провайдером (локальная Ollama `qwen3.5:9b-q8_0`, см. README), `JEV_API_KEY` для Jev и `YOOKASSA_MCP_TOKEN` от `@yookassa_hack_dev_bot`. Для Ollama заранее отправьте один запрос в чат, чтобы модель загрузилась в видеопамять.
 2. `npm run build && npm start`.
 3. Mission Control → «Сбросить демо-данные».
 4. «Проверить MCP (tools/list)»: убедиться, что горит **LIVE MCP**.

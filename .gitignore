@@ -35,5 +35,3 @@ npm-debug.log*
 
 # Подсказки для ИИ-помощников, которые генерирует next dev
 AGENTS.md
-CLAUDE.md
-.claude/

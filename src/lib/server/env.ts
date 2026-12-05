@@ -18,7 +18,7 @@ const EnvSchema = z.object({
   /** Reverse proxies in front of the app that append to X-Forwarded-For (login rate limit); 0 = do not trust the header. */
   TRUSTED_PROXY_HOPS: z.coerce.number().int().min(0).default(0),
 
-  LLM_PROVIDER: z.enum(["anthropic", "openai-compatible", "mock", ""]).default(""),
+  LLM_PROVIDER: z.enum(["openai-compatible", "mock", ""]).default(""),
   LLM_API_KEY: z.string().optional(),
   LLM_BASE_URL: z.string().optional(),
   LLM_MODEL: z.string().optional(),
@@ -26,8 +26,8 @@ const EnvSchema = z.object({
   /** openai-compatible only: sent as `reasoning_effort` (e.g. "none" turns off thinking in Ollama). */
   LLM_REASONING_EFFORT: z.enum(["none", "low", "medium", "high"]).optional(),
 
-  /** Sales Recovery decision engine: "llm" = the LLM above answering decision questions; "jev" = Jev System One API. */
-  DECISION_ENGINE: z.enum(["llm", "jev"]).default("llm"),
+  /** Sales Recovery decision engine: "auto" = Jev when its key is set, else the LLM; "jev" = Jev only; "llm" = the LLM above. */
+  DECISION_ENGINE: z.enum(["auto", "llm", "jev"]).default("auto"),
   /** Jev (TypeSafe AI) decision API — POST /v1/systemone per docs.typesafe.ai, verified live. Not called without a key. */
   JEV_API_URL: z.string().optional(),
   JEV_API_KEY: z.string().optional(),

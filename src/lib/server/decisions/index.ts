@@ -56,7 +56,7 @@ function llmEngine(opts: EngineOptions = {}): DecisionEngine {
   if (status.status === "MOCK") return mockEngine();
   if (status.status === "MISSING") return new UnavailableEngine("llm", "—", status.label);
   const p = status.provider;
-  const label = p.id === "anthropic" ? `LLM · Anthropic · ${p.model}` : `LLM · ${hostOf(e.LLM_BASE_URL ?? "")} · ${p.model}`;
+  const label = `LLM · ${hostOf(e.LLM_BASE_URL ?? "")} · ${p.model}`;
   return new LlmDecisionEngine(p, "llm", label, "LIVE", llmCostBasis(p.id, e.LLM_BASE_URL ?? null));
 }
 
@@ -68,9 +68,17 @@ export function engineById(id: EngineId, opts: EngineOptions = {}): DecisionEngi
 }
 
 /**
- * The configured engine: DECISION_ENGINE=llm (default) | jev. With LLM_PROVIDER=mock the "llm" engine is the
- * MOCK engine (id "mock", labelled so). Jev without key → status NOT_CONFIGURED, decide() throws.
+ * The configured engine: DECISION_ENGINE=auto (default) | jev | llm.
+ * - auto: Jev (best accuracy and ~0.2 s per decision in docs/EVAL_RECOVERY.md) when JEV_API_URL and JEV_API_KEY
+ *   are set, otherwise the LLM engine. Every decision records which engine actually answered.
+ * - jev: Jev only; without a key → status NOT_CONFIGURED, decide() throws (no silent substitution).
+ * - llm: the LLM engine; with LLM_PROVIDER=mock it is the MOCK engine (id "mock", labelled so).
  */
 export function decisionEngine(): DecisionEngine {
-  return engineById(env().DECISION_ENGINE);
+  const mode = env().DECISION_ENGINE;
+  if (mode === "auto") {
+    const jev = engineById("jev");
+    return jev.status === "LIVE" ? jev : engineById("llm");
+  }
+  return engineById(mode);
 }

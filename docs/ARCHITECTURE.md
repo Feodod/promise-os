@@ -17,7 +17,7 @@ Route handlers (src/app/api/**)  — тонкие обёртки: валидац
    ├─ refund-service.ts         запрос → одобрение сотрудника → create_refund
    ├─ mcp/client.ts             MCP SDK (Streamable HTTP), классификация ошибок
    ├─ mcp/yookassa.ts           allowlist инструментов, discovery tools/list, zod-схемы ответов, трассы
-   └─ llm/provider.ts           Anthropic (structured output) / OpenAI-compatible / MOCK (только тесты)
+   └─ llm/provider.ts           OpenAI-compatible (Ollama по умолчанию) / MOCK (только тесты)
    ▼
 SQLite (node:sqlite, WAL)  — merchants, catalog, promises, payments, refunds, timeline, agent_runs, mcp_traces, experiment_events
 ```

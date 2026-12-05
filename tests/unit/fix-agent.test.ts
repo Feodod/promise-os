@@ -217,30 +217,22 @@ describe("#28 MOCK intent does not read a time as a budget", () => {
   });
 });
 
-describe("#29 Anthropic provider classifies refusal / max_tokens even though the SDK parses first", () => {
+describe("#29 OpenAI-compatible provider classifies refusal / bad output", () => {
   const Schema = z.strictObject({ answer: z.string() });
   const saved = { ...process.env };
 
-  function anthropicReturning(text: string, stopReason: string) {
-    process.env.LLM_PROVIDER = "anthropic";
+  function providerReturning(message: { content?: string; refusal?: string | null }) {
+    process.env.LLM_PROVIDER = "openai-compatible";
     process.env.LLM_API_KEY = "test-llm-key";
-    process.env.LLM_BASE_URL = "http://llm.test";
+    process.env.LLM_BASE_URL = "http://llm.test/v1";
+    process.env.LLM_MODEL = "test-model";
     resetEnvCache();
     const fetchMock = vi.fn(
       async () =>
-        new Response(
-          JSON.stringify({
-            id: "msg_test",
-            type: "message",
-            role: "assistant",
-            model: "claude-opus-5-5",
-            content: [{ type: "text", text }],
-            stop_reason: stopReason,
-            stop_sequence: null,
-            usage: { input_tokens: 1, output_tokens: 1 },
-          }),
-          { status: 200, headers: { "content-type": "application/json", "request-id": "req_test" } },
-        ),
+        new Response(JSON.stringify({ choices: [{ message }], usage: { prompt_tokens: 1, completion_tokens: 1 } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
     );
     vi.stubGlobal("fetch", fetchMock);
     const status = llm();
@@ -266,30 +258,28 @@ describe("#29 Anthropic provider classifies refusal / max_tokens even though the
 
   const req = { system: "s", messages: [{ role: "user" as const, content: "привет" }], schema: Schema, schemaName: "T", task: "intent" as const };
 
-  it("refusal text (not JSON) → REFUSAL", async () => {
-    const { provider, fetchMock } = anthropicReturning("Я не могу помочь с этим запросом.", "refusal");
+  it("refusal → REFUSAL", async () => {
+    const { provider, fetchMock } = providerReturning({ content: "", refusal: "Я не могу помочь с этим запросом." });
     const e = await errorOf(provider.structured(req));
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(e.code).toBe("REFUSAL");
     expect(e.message).toBe("Модель отказалась обработать запрос");
   });
 
-  it("output cut by max_tokens → INVALID_OUTPUT", async () => {
-    const { provider } = anthropicReturning('{"answer": "нач', "max_tokens");
+  it("output cut mid-JSON → INVALID_OUTPUT", async () => {
+    const { provider } = providerReturning({ content: '{"answer": "нач' });
     const e = await errorOf(provider.structured(req));
     expect(e.code).toBe("INVALID_OUTPUT");
-    expect(e.message).toMatch(/max_tokens/);
   });
 
-  it("end_turn with non-schema text → INVALID_OUTPUT, not PROVIDER_ERROR", async () => {
-    const { provider } = anthropicReturning("not json", "end_turn");
+  it("JSON that does not match the schema → INVALID_OUTPUT, not PROVIDER_ERROR", async () => {
+    const { provider } = providerReturning({ content: '{"other": 1}' });
     const e = await errorOf(provider.structured(req));
     expect(e.code).toBe("INVALID_OUTPUT");
-    expect(e.message).not.toMatch(/Failed to parse/);
   });
 
-  it("valid JSON still parses", async () => {
-    const { provider } = anthropicReturning('{"answer":"ок"}', "end_turn");
+  it("valid JSON (also inside a ```json fence) parses", async () => {
+    const { provider } = providerReturning({ content: '```json\n{"answer":"ок"}\n```' });
     await expect(provider.structured(req)).resolves.toEqual({ answer: "ок" });
   });
 });

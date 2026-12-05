@@ -26,7 +26,7 @@ export function llmCostBasis(providerId: LlmProvider["id"], baseUrl: string | nu
     if (LOCAL_HOSTS.has(host)) return { usd: 0, basis: "локальная модель: плата за API 0, электроэнергия и GPU не учтены" };
     return { usd: null, basis: "тариф провайдера не задан в приложении — стоимость не считается, см. токены" };
   }
-  return { usd: null, basis: "тариф Anthropic не зашит в приложение — стоимость не считается, см. токены" };
+  return { usd: null, basis: "адрес LLM не задан — стоимость не считается, см. токены" };
 }
 
 function mapLlmError(e: unknown): DecisionError {

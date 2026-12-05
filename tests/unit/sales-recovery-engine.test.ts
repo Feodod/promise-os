@@ -157,6 +157,19 @@ describe("decisions: Jev adapter (POST /v1/systemone; never called unconfigured)
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
+  it("DECISION_ENGINE=auto (default): Jev when configured, otherwise the LLM engine, without calling anything", () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+    setEnv({ DECISION_ENGINE: undefined, JEV_API_URL: "https://api.typesafe.ai/v1/systemone", JEV_API_KEY: "test-jev-key" });
+    const withKey = decisionEngine();
+    expect(withKey.id).toBe("jev");
+    expect(withKey.status).toBe("LIVE");
+    setEnv({ DECISION_ENGINE: "auto", JEV_API_URL: undefined, JEV_API_KEY: undefined });
+    const withoutKey = decisionEngine();
+    expect(withoutKey.id).not.toBe("jev");
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
   it("key without URL is still NOT_CONFIGURED", () => {
     setEnv({ JEV_API_KEY: "k", JEV_API_URL: undefined });
     expect(engineById("jev").status).toBe("NOT_CONFIGURED");
