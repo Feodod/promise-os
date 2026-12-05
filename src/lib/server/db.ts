@@ -245,6 +245,7 @@ export function db(): DatabaseSync {
   const database = new DatabaseSync(file);
   database.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
   migrate(database);
+  ensurePaymentIdIndex(database);
   g.__promiseOsDb = database;
   return database;
 }
@@ -270,6 +271,23 @@ function migrate(database: DatabaseSync) {
       database.exec("ROLLBACK");
       throw e;
     }
+  }
+}
+
+/**
+ * A provider payment belongs to one attempt only (the services check it in their transactions; this is the
+ * database backstop). Idempotent and run on every start instead of as a versioned migration: an old database
+ * that already holds a duplicate keeps working (with a warning) instead of failing to open, and gets the index
+ * once the duplicate is cleaned up.
+ */
+function ensurePaymentIdIndex(database: DatabaseSync) {
+  try {
+    database.exec(
+      "CREATE UNIQUE INDEX IF NOT EXISTS idx_payments_external_id ON payments(external_payment_id) WHERE external_payment_id IS NOT NULL",
+    );
+  } catch (e) {
+    if (!isUniqueViolation(e)) throw e;
+    console.warn("[db] payments.external_payment_id has duplicates; the UNIQUE index is not created until they are resolved");
   }
 }
 

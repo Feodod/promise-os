@@ -1,7 +1,7 @@
 import "server-only";
 import { ApiError, buyerKey, currentTenant, isStaff } from "./context";
 import { agentActions, agentRuns, experiments, integrations, mcpTraces, payments, promises, refunds, sessions, timeline, type Merchant, type PromiseRecord } from "./repo";
-import { capabilitiesFromIntegration, resolveConnection, type Capabilities } from "./mcp/yookassa";
+import { capabilitiesFromIntegration, ensureDiscovery, resolveConnection, type Capabilities } from "./mcp/yookassa";
 import { llm } from "./llm/provider";
 import { refundableMinor } from "./refund-service";
 import { env } from "./env";
@@ -28,7 +28,74 @@ export function cachedCapabilities(merchantId: string): Capabilities {
   return capabilitiesFromIntegration(integrations.getMcp(merchantId), conn.ok, conn.ok ? null : conn.message);
 }
 
-export function promiseView(merchant: Merchant, promise: PromiseRecord, asStaff: boolean) {
+/** After a failed discovery, buyer-triggered tools/list is retried at most this often per tenant. */
+const BUYER_DISCOVERY_MIN_INTERVAL_MS = 30_000;
+
+/** One tools/list in flight per tenant: parallel buyer reads (page polls, header, assistant) share it. */
+const inFlightDiscovery = new Map<string, Promise<Capabilities>>();
+
+/**
+ * Discovery for buyer-triggered paths: deduplicated per tenant, and after a failed tools/list
+ * (ERROR / REAUTH_REQUIRED) the cached snapshot is returned without a network call for 30 s.
+ */
+function buyerDiscovery(merchantId: string): Promise<Capabilities> {
+  const cached = cachedCapabilities(merchantId);
+  if (!cached.configured) return Promise.resolve(cached);
+  const failed = cached.status === "ERROR" || cached.status === "REAUTH_REQUIRED";
+  const checkedAgo = cached.lastCheckedAt ? Date.now() - Date.parse(cached.lastCheckedAt) : Number.POSITIVE_INFINITY;
+  if (failed && checkedAgo < BUYER_DISCOVERY_MIN_INTERVAL_MS) return Promise.resolve(cached);
+  const pending = inFlightDiscovery.get(merchantId);
+  if (pending) return pending;
+  const run = ensureDiscovery(merchantId).finally(() => inFlightDiscovery.delete(merchantId));
+  inFlightDiscovery.set(merchantId, run);
+  return run;
+}
+
+/**
+ * Capabilities for buyer-facing responses. A configured tenant that was never discovered (fresh seed,
+ * demo reset, new token) or whose snapshot is stale gets a tools/list via ensureDiscovery (10-minute cache),
+ * so buyers see live checkout without a staff member pressing «Проверить MCP» first.
+ */
+export async function freshCapabilities(merchantId: string): Promise<Capabilities> {
+  return buyerDiscovery(merchantId);
+}
+
+/**
+ * Demo order without payment is possible: feature on, APP_MODE=demo, no usable live MCP (see below), and no
+ * payment attempt for this Promise (one may exist at the provider; the server refuses with PAYMENT_EXISTS).
+ */
+function demoOrderAvailable(merchant: Merchant, caps: Capabilities, hasPaymentAttempts: boolean): boolean {
+  return (
+    merchant.config.features.demoOrdersWithoutPayment &&
+    env().APP_MODE === "demo" &&
+    (!caps.configured || caps.status === "MISSING_TOOLS") &&
+    !hasPaymentAttempts
+  );
+}
+
+/**
+ * Demo order without payment is a rehearsal path for tenants WITHOUT a live MCP connection, in APP_MODE=demo only.
+ * A configured tenant is refused unless a successful tools/list proved create_payment/get_payment are missing.
+ * Returns the capabilities that were used for the decision.
+ */
+export async function assertDemoOrderAllowed(merchantId: string): Promise<Capabilities> {
+  if (env().APP_MODE !== "demo") {
+    throw new ApiError(403, "DEMO_ONLY", "Демо-заказ без оплаты доступен только в демо-режиме (APP_MODE=demo)");
+  }
+  if (!resolveConnection(merchantId).ok) return cachedCapabilities(merchantId);
+  const caps = await buyerDiscovery(merchantId);
+  if (caps.liveCheckout) {
+    throw new ApiError(409, "LIVE_AVAILABLE", "Live-оплата через MCP доступна — демо-заказ без оплаты не нужен");
+  }
+  if (caps.status !== "MISSING_TOOLS") {
+    throw new ApiError(503, "MCP_UNAVAILABLE", "MCP ЮKassa подключён, но сейчас недоступен — демо-заказ без оплаты запрещён. Повторите оплату позже");
+  }
+  return caps;
+}
+
+/** `capabilities` overrides the cached snapshot (pass freshCapabilities() in buyer-facing reads). */
+export function promiseView(merchant: Merchant, promise: PromiseRecord, asStaff: boolean, capabilities?: Capabilities) {
+  const caps = capabilities ?? cachedCapabilities(merchant.id);
   const pays = payments.listByPromise(merchant.id, promise.id).map((p) => ({
     id: p.id,
     externalPaymentId: p.externalPaymentId,
@@ -68,7 +135,7 @@ export function promiseView(merchant: Merchant, promise: PromiseRecord, asStaff:
       createdAt: promise.createdAt,
       updatedAt: promise.updatedAt,
     },
-    merchant: { id: merchant.id, name: merchant.name, timezone: merchant.timezone, rescueBudgetMinor: merchant.policy.rescueBudgetMinor, receiptsEnabled: merchant.config.receipt.enabled, demoOrdersWithoutPayment: merchant.config.features.demoOrdersWithoutPayment },
+    merchant: { id: merchant.id, name: merchant.name, timezone: merchant.timezone, rescueBudgetMinor: merchant.policy.rescueBudgetMinor, receiptsEnabled: merchant.config.receipt.enabled, demoOrdersWithoutPayment: demoOrderAvailable(merchant, caps, pays.length > 0) },
     payments: pays,
     refunds: refunds.listByPromise(merchant.id, promise.id),
     refundable: refundableMinor(merchant, promise.id),
@@ -76,7 +143,7 @@ export function promiseView(merchant: Merchant, promise: PromiseRecord, asStaff:
     actions: agentActions.forPromise(merchant.id, promise.id),
     agentRuns: asStaff ? agentRuns.forPromise(merchant.id, promise.id) : [],
     mcpTraces: asStaff ? mcpTraces.forPromise(merchant.id, promise.id) : [],
-    capabilities: cachedCapabilities(merchant.id),
+    capabilities: caps,
     asStaff,
   };
 }

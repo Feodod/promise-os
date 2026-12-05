@@ -20,6 +20,8 @@ process.env.YOOKASSA_MCP_TOKEN = "test-token";
 process.env.YOOKASSA_MCP_URL = "http://mcp.test/hackathon";
 process.env.DEMO_TENANT_ID = "florist-demo";
 process.env.MCP_CALL_TIMEOUT_MS = "5000";
+// The "lost response must settle" wait is covered by its own test; elsewhere staff may resolve at once.
+process.env.RECONCILE_SETTLE_MS = "0";
 delete process.env.MERCHANT_ACCESS_CODE;
 delete process.env.LLM_API_KEY;
 delete process.env.YOOKASSA_GATEWAY_ID;

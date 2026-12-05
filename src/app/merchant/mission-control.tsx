@@ -45,6 +45,7 @@ export function MissionControl() {
       if (my !== seq.current) return r.kind === "ok";
       if (r.kind === "ok") {
         setData(r.data);
+        setDemoOpen(r.data.demoOpenAccess);
         setAuth("ok");
         setError(null);
         setUpdatedAt(new Date().toISOString());
@@ -52,6 +53,7 @@ export function MissionControl() {
       }
       if (r.kind === "auth") {
         setAuth("login");
+        setDemoOpen(false);
         setData(null);
         setError(null);
         return false;
@@ -99,9 +101,8 @@ export function MissionControl() {
       await api<{ ok: boolean }>("/api/merchant/logout", { body: {} });
       setData(null);
       setAuth("checking");
-      // Without an access code (demo mode) the console stays open even after logout.
-      const stillOpen = await load();
-      setDemoOpen(stillOpen);
+      // Without an access code (demo mode) the console stays open even after logout; load() shows the notice.
+      await load();
     } catch (e) {
       setError(errorText(e));
     } finally {
@@ -129,6 +130,8 @@ export function MissionControl() {
   const c = (k: string) => counts[k] ?? 0;
   const inFlight = c("PAYMENT_PENDING") + c("PAID") + c("FULFILLMENT_MONITORING");
   const statusChips = PROMISE_STATUSES.filter((s) => c(s) > 0);
+  // get_refunds absence is known only after a successful tools/list; otherwise leave it undefined (the server explains).
+  const toolsListed = tenant.mcp.configured && (tenant.mcp.status === "HEALTHY" || tenant.mcp.status === "MISSING_TOOLS");
 
   return (
     <div className="space-y-6">
@@ -186,7 +189,7 @@ export function MissionControl() {
       <div className="grid gap-6 lg:grid-cols-3">
         <div className="space-y-6 lg:col-span-2">
           <AwaitingQueue actions={data.awaiting} promisesById={promisesById} tz={tz} />
-          <RefundsPanel refunds={data.openRefunds} promisesById={promisesById} canCreateRefund={tenant.mcp.canCreateRefund} tz={tz} onChanged={load} />
+          <RefundsPanel refunds={data.openRefunds} promisesById={promisesById} canCreateRefund={tenant.mcp.canCreateRefund} canReadRefunds={toolsListed ? tenant.mcp.canReadRefunds : undefined} tz={tz} onChanged={load} />
         </div>
         <div className="space-y-6">
           <IntegrationStatus tenant={tenant} />

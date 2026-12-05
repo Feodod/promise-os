@@ -54,7 +54,9 @@ function mockIntent(system: string, messages: LlmMessage[]) {
   for (const [re, cat] of map) if (re.test(lower) && categories.includes(cat)) (category = category ?? cat);
 
   let budget: number | null = null;
-  const b1 = /(?:до|не дороже|бюджет[^0-9]{0,12})\s*(\d[\d\s]{1,9})\s*(тыс|k|к)?/i.exec(text);
+  // A time such as «до 18:00» / «до 18 ч» is a deadline, not a budget; «к» counts as thousands only when not
+  // followed by a number («до 5000 к 19:00»).
+  const b1 = /(?:до|не дороже|бюджет[^0-9]{0,12})\s*(\d[\d\s]{1,9})(?!\s*(?:[:.]\d|час|ч(?![а-яё])))\s*(тыс|k|к(?!\s*\d))?/i.exec(text);
   if (b1) {
     budget = Number(b1[1].replace(/\s/g, ""));
     if (b1[2]) budget *= 1000;
@@ -105,9 +107,9 @@ function mockIntent(system: string, messages: LlmMessage[]) {
 
 function mockRanking(messages: LlmMessage[]) {
   const last = messages[messages.length - 1]?.content ?? "";
-  const candidates = (extractJsonAfter("CANDIDATES_JSON:", last) as { sku: string; priceMinor: number }[] | null) ?? [];
+  const candidates = (extractJsonAfter("CANDIDATES_JSON:", last) as { sku: string; priceRub: number }[] | null) ?? [];
   const ranked = [...candidates]
-    .sort((a, b) => a.priceMinor - b.priceMinor)
+    .sort((a, b) => a.priceRub - b.priceRub)
     .map((c, i) => ({ sku: c.sku, fitScore: Math.max(0.3, 0.9 - i * 0.15), reason: "MOCK: ранжирование по цене внутри бюджета", tradeoffs: [] as string[] }));
   return {
     ranked,
@@ -118,8 +120,8 @@ function mockRanking(messages: LlmMessage[]) {
 
 function mockRecovery(messages: LlmMessage[]) {
   const last = messages[messages.length - 1]?.content ?? "";
-  const options = (extractJsonAfter("OPTIONS_JSON:", last) as { id: string; meetsDeadline: boolean; extraCostMinor: number; action: string }[] | null) ?? [];
-  const best = options.filter((o) => o.meetsDeadline && o.action !== "keep_current").sort((a, b) => a.extraCostMinor - b.extraCostMinor)[0];
+  const options = (extractJsonAfter("OPTIONS_JSON:", last) as { id: string; meetsDeadline: boolean; extraCostRub: number; action: string }[] | null) ?? [];
+  const best = options.filter((o) => o.meetsDeadline && o.action !== "keep_current").sort((a, b) => a.extraCostRub - b.extraCostRub)[0];
   return {
     selectedOptionId: best?.id ?? null,
     reason: best ? "MOCK: самый дешёвый вариант, успевающий к сроку" : "MOCK: нет варианта, успевающего к сроку",

@@ -15,16 +15,22 @@ const EnvSchema = z.object({
   DB_PATH: z.string().optional(),
   SESSION_SECRET: z.string().optional(),
   MERCHANT_ACCESS_CODE: z.string().optional(),
+  /** Reverse proxies in front of the app that append to X-Forwarded-For (login rate limit); 0 = do not trust the header. */
+  TRUSTED_PROXY_HOPS: z.coerce.number().int().min(0).default(0),
 
   LLM_PROVIDER: z.enum(["anthropic", "openai-compatible", "mock", ""]).default(""),
   LLM_API_KEY: z.string().optional(),
   LLM_BASE_URL: z.string().optional(),
   LLM_MODEL: z.string().optional(),
   LLM_TIMEOUT_MS: z.coerce.number().int().positive().default(60000),
+  /** openai-compatible only: sent as `reasoning_effort` (e.g. "none" turns off thinking in Ollama). */
+  LLM_REASONING_EFFORT: z.enum(["none", "low", "medium", "high"]).optional(),
 
   YOOKASSA_MCP_URL: z.string().url().default("https://mcp.yookassa.ru/hackathon"),
   YOOKASSA_MCP_TOKEN: z.string().optional(),
   YOOKASSA_GATEWAY_ID: z.string().optional(),
+  /** Minimum age of a lost create_payment/create_refund before staff may confirm "not created": YooKassa may still be processing it. */
+  RECONCILE_SETTLE_MS: z.coerce.number().int().min(0).default(120000),
   MCP_CALL_TIMEOUT_MS: z.coerce.number().int().positive().default(20000),
 
   ENCRYPTION_KEY: z.string().optional(),

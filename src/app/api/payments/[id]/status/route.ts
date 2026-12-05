@@ -1,5 +1,5 @@
 import { handle, ok } from "@/lib/server/context";
-import { loadPromiseForCaller, promiseView } from "@/lib/server/views";
+import { freshCapabilities, loadPromiseForCaller, promiseView } from "@/lib/server/views";
 import { refreshPayment } from "@/lib/server/payment-service";
 import { promises } from "@/lib/server/repo";
 
@@ -10,6 +10,6 @@ export async function GET(request: Request, ctx: RouteContext<"/api/payments/[id
     const { merchant, promise, asStaff } = await loadPromiseForCaller(id);
     const force = new URL(request.url).searchParams.get("force") === "1";
     await refreshPayment(merchant, promise.id, { force });
-    return ok(promiseView(merchant, promises.get(merchant.id, id)!, asStaff));
+    return ok(promiseView(merchant, promises.get(merchant.id, id)!, asStaff, await freshCapabilities(merchant.id)));
   });
 }

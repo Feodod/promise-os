@@ -58,13 +58,27 @@ class AnthropicProvider implements LlmProvider {
   async structured<T>(req: StructuredRequest<T>): Promise<T> {
     try {
       const useFallbacks = FALLBACK_CAPABLE.has(this.model);
+      // The SDK parses every text block with format.parse and throws on refusal text or output cut off by
+      // max_tokens before stop_reason can be inspected. Make parsing lenient (null on failure) so the
+      // stop_reason checks below run first; the result is still Zod-validated afterwards.
+      const format = betaZodOutputFormat(req.schema as z.ZodType);
+      const lenientFormat: typeof format = {
+        ...format,
+        parse: (content: string) => {
+          try {
+            return format.parse(content);
+          } catch {
+            return null;
+          }
+        },
+      };
       const response = await this.client.beta.messages.parse({
         model: this.model,
         max_tokens: req.maxTokens ?? 16000,
         system: req.system,
         messages: req.messages,
         // Low effort: short extraction/ranking tasks in an interactive storefront.
-        output_config: { format: betaZodOutputFormat(req.schema as z.ZodType), effort: "low" },
+        output_config: { format: lenientFormat, effort: "low" },
         ...(useFallbacks ? { betas: ["server-side-fallback-2026-07-01"], fallbacks: "default" as const } : {}),
       });
       if (response.stop_reason === "refusal") {
@@ -73,11 +87,18 @@ class AnthropicProvider implements LlmProvider {
       if (response.stop_reason === "max_tokens") {
         throw new LlmError("INVALID_OUTPUT", "Ответ модели обрезан по max_tokens");
       }
+      if (response.parsed_output === null || response.parsed_output === undefined) {
+        throw new LlmError("INVALID_OUTPUT", "Ответ модели не является JSON по заданной схеме");
+      }
       const parsed = req.schema.safeParse(response.parsed_output);
       if (!parsed.success) throw new LlmError("INVALID_OUTPUT", "Ответ модели не прошёл Zod-валидацию");
       return parsed.data;
     } catch (e) {
       if (e instanceof LlmError) throw e;
+      // Safety net if the SDK still throws its own structured-output parse error (no stop_reason available then).
+      if (e instanceof Anthropic.AnthropicError && !(e instanceof Anthropic.APIError) && /Failed to parse structured output/i.test(e.message)) {
+        throw new LlmError("INVALID_OUTPUT", "Ответ модели не разобран по схеме (возможен отказ модели или обрезка по max_tokens)");
+      }
       if (e instanceof Anthropic.APIConnectionTimeoutError) throw new LlmError("TIMEOUT", "LLM не ответила вовремя");
       if (e instanceof Anthropic.AuthenticationError) throw new LlmError("NOT_CONFIGURED", "LLM: неверный ключ API");
       if (e instanceof Anthropic.RateLimitError) throw new LlmError("PROVIDER_ERROR", "LLM: превышен лимит запросов");
@@ -126,13 +147,14 @@ class OpenAiCompatibleProvider implements LlmProvider {
       },
       ...req.messages,
     ];
+    const effort = env().LLM_REASONING_EFFORT;
+    const base = { model: this.model, messages, ...(effort ? { reasoning_effort: effort } : {}) };
     let res = await this.post({
-      model: this.model,
-      messages,
+      ...base,
       response_format: { type: "json_schema", json_schema: { name: req.schemaName, schema: jsonSchema, strict: true } },
     });
     if (res.status === 400 || res.status === 422) {
-      res = await this.post({ model: this.model, messages, response_format: { type: "json_object" } });
+      res = await this.post({ ...base, response_format: { type: "json_object" } });
     }
     if (res.status === 401 || res.status === 403) throw new LlmError("NOT_CONFIGURED", "LLM: неверный ключ API");
     if (!res.ok) throw new LlmError("PROVIDER_ERROR", `LLM HTTP ${res.status}`);

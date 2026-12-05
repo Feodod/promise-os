@@ -189,6 +189,7 @@ export class FakeYooKassaMcp {
   }
 
   private publicPayment(p: FakePayment) {
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
     const { hiddenFromList: _h, ...rest } = p;
     return rest;
   }

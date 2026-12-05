@@ -1,9 +1,9 @@
 "use client";
 
 import Link from "next/link";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { api, errorText } from "@/lib/client/api";
-import { formatDateTime, formatMoney } from "@/lib/client/format";
+import { formatDateTime, formatMoney, formatTime } from "@/lib/client/format";
 import { Button, Card, Empty, ErrorBox, Notice, SourceBadge, cx } from "@/components/ui";
 import { ACTION_TYPE_LABEL, REFUND_STATE_LABEL, proposalSummary, readVerdict, type AgentAction, type PromiseRow, type RefundRecord } from "./types";
 
@@ -66,11 +66,75 @@ export function AwaitingQueue({ actions, promisesById, tz }: { actions: AgentAct
 }
 
 type DecideResponse = { refund: RefundRecord };
+type ResolveResponse = { refund: RefundRecord; outcome: "ADOPTED" | "NOT_FOUND" | "AMBIGUOUS" | "CONFIRMED_NOT_CREATED" };
+type Resolution = { type: "reconcile" } | { type: "confirm_not_created" } | { type: "adopt"; externalRefundId: string };
 
-export function RefundsPanel({ refunds, promisesById, canCreateRefund, tz, onChanged }: { refunds: RefundRecord[]; promisesById: Map<string, PromiseRow>; canCreateRefund: boolean; tz: string; onChanged: () => Promise<unknown> }) {
+const RESOLVE_OUTCOME_TEXT: Record<ResolveResponse["outcome"], string> = {
+  ADOPTED: "возврат найден и сопоставлен",
+  NOT_FOUND: "в get_refunds подходящий возврат не найден — проверьте ЛК ЮKassa",
+  AMBIGUOUS: "найдено несколько подходящих возвратов — укажите ID возврата вручную",
+  CONFIRMED_NOT_CREATED: "запрос закрыт как не созданный, сумма снова доступна",
+};
+
+/** Same as STALE_SENDING_MS in refund-service: before this, resolving an APPROVED_SENDING refund returns 409 STILL_SENDING. */
+const STALE_SENDING_MS = 10 * 60 * 1000;
+
+/** Current time, refreshed every `intervalMs` (so rows unlock without a page reload). */
+function useNow(intervalMs: number): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const id = window.setInterval(() => setNow(Date.now()), intervalMs);
+    return () => window.clearInterval(id);
+  }, [intervalMs]);
+  return now;
+}
+
+/**
+ * `canReadRefunds`: false only when a successful tools/list confirmed get_refunds is missing — then the reconcile
+ * button is hidden. Leave it undefined when unknown: the server checks and explains.
+ */
+export function RefundsPanel({
+  refunds,
+  promisesById,
+  canCreateRefund,
+  canReadRefunds,
+  tz,
+  onChanged,
+}: {
+  refunds: RefundRecord[];
+  promisesById: Map<string, PromiseRow>;
+  canCreateRefund: boolean;
+  canReadRefunds?: boolean;
+  tz: string;
+  onChanged: () => Promise<unknown>;
+}) {
+  const now = useNow(10_000);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<string | null>(null);
+  const [adoptIds, setAdoptIds] = useState<Record<string, string>>({});
+
+  async function resolve(r: RefundRecord, resolution: Resolution) {
+    const amount = formatMoney(r.amountMinor);
+    if (resolution.type === "confirm_not_created") {
+      const text = `Закрыть возврат ${amount} как НЕ созданный в ЮKassa?\n\nСначала проверьте личный кабинет ЮKassa. Сумма снова станет доступна для возврата.`;
+      if (!window.confirm(text)) return;
+    }
+    setBusy(r.id + resolution.type);
+    setError(null);
+    setResult(null);
+    try {
+      const res = await api<ResolveResponse>(`/api/merchant/refunds/${encodeURIComponent(r.id)}/resolve`, { body: resolution });
+      const st = res.refund.state;
+      setResult(`Возврат ${amount}: ${RESOLVE_OUTCOME_TEXT[res.outcome]} (${REFUND_STATE_LABEL[st] ?? st})`);
+      if (resolution.type === "adopt") setAdoptIds((m) => ({ ...m, [r.id]: "" }));
+      await onChanged();
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusy(null);
+    }
+  }
 
   async function decide(r: RefundRecord, decision: "approve" | "reject") {
     const amount = formatMoney(r.amountMinor);
@@ -78,7 +142,7 @@ export function RefundsPanel({ refunds, promisesById, canCreateRefund, tz, onCha
       decision === "approve"
         ? canCreateRefund
           ? `Одобрить возврат ${amount}?\n\nБудет вызван РЕАЛЬНЫЙ инструмент MCP ЮKassa create_refund — деньги вернутся покупателю. Отменить это действие нельзя.`
-          : `Одобрить возврат ${amount}?\n\ncreate_refund не обнаружен в MCP — возврат будет помечен для ручного выполнения в личном кабинете ЮKassa.`
+          : `Одобрить возврат ${amount}?\n\ncreate_refund сейчас недоступен. Если MCP подключён, но инструмента нет в tools/list, возврат будет помечен для ручного выполнения в личном кабинете ЮKassa. Если MCP не отвечает, сервер откажет — повторите позже.`
         : `Отклонить запрос на возврат ${amount}?`;
     if (!window.confirm(text)) return;
     setBusy(r.id + decision);
@@ -108,6 +172,8 @@ export function RefundsPanel({ refunds, promisesById, canCreateRefund, tz, onCha
             {refunds.map((r) => {
               const p = promisesById.get(r.promiseId);
               const decidable = r.state === "REQUESTED";
+              const resolvableAt = Date.parse(r.updatedAt) + STALE_SENDING_MS;
+              const stillSending = r.state === "APPROVED_SENDING" && now < resolvableAt;
               return (
                 <li key={r.id} className="flex flex-col gap-2 py-3 sm:flex-row sm:items-center sm:justify-between">
                   <div className="min-w-0">
@@ -133,10 +199,43 @@ export function RefundsPanel({ refunds, promisesById, canCreateRefund, tz, onCha
                         Отклонить
                       </Button>
                     </div>
+                  ) : stillSending ? (
+                    <div className="max-w-xs shrink-0 text-xs text-slate-600 sm:text-right">
+                      Отправляется в ЮKassa. Если ответ не придёт, сверка станет доступна после {formatTime(new Date(resolvableAt).toISOString(), tz)}.
+                    </div>
                   ) : (
-                    <Link href={`/promise/${r.promiseId}`} className="shrink-0 text-sm font-medium text-indigo-700 hover:underline">
-                      Сверить на странице Promise →
-                    </Link>
+                    <div className="flex shrink-0 flex-col gap-2 sm:items-end">
+                      <div className="flex flex-wrap gap-2">
+                        {canReadRefunds !== false && (
+                          <Button variant="primary" loading={busy === r.id + "reconcile"} disabled={busy !== null} onClick={() => resolve(r, { type: "reconcile" })}>
+                            Сверить через get_refunds
+                          </Button>
+                        )}
+                        <Button variant="secondary" loading={busy === r.id + "confirm_not_created"} disabled={busy !== null} onClick={() => resolve(r, { type: "confirm_not_created" })}>
+                          {r.state === "MANUAL" ? "Возврат не выполнялся" : "Возврат не создан"}
+                        </Button>
+                      </div>
+                      {canReadRefunds === false && <div className="text-xs text-slate-600">get_refunds нет в MCP — найдите возврат в ЛК ЮKassa и сопоставьте его по ID.</div>}
+                      <form
+                        className="flex gap-2"
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          const externalRefundId = (adoptIds[r.id] ?? "").trim();
+                          if (externalRefundId.length >= 8) void resolve(r, { type: "adopt", externalRefundId });
+                        }}
+                      >
+                        <input
+                          className="input w-48 font-mono text-xs"
+                          placeholder="ID возврата из ЛК ЮKassa"
+                          aria-label="ID возврата в ЮKassa"
+                          value={adoptIds[r.id] ?? ""}
+                          onChange={(e) => setAdoptIds((m) => ({ ...m, [r.id]: e.target.value }))}
+                        />
+                        <Button type="submit" variant="secondary" loading={busy === r.id + "adopt"} disabled={busy !== null || (adoptIds[r.id] ?? "").trim().length < 8}>
+                          Сопоставить
+                        </Button>
+                      </form>
+                    </div>
                   )}
                 </li>
               );

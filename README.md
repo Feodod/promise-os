@@ -37,7 +37,19 @@ npm start
 AI-режим без настоящей модели **не имитируется**: при `LLM_PROVIDER` пустом ассистент показывает «LLM MISSING», а обычный магазин продолжает работать.
 
 - **Anthropic** (по умолчанию `claude-opus-5-5`): `LLM_PROVIDER=anthropic`. Авторизация — `ant auth login` (вход через браузер, ключ не нужен) или переменная `ANTHROPIC_API_KEY` / `LLM_API_KEY`. Для моделей Claude 5 включены серверные fallback-модели (`server-side-fallback-2026-07-01`): если основная модель отказывается отвечать, запрос автоматически обрабатывает резервная.
-- **OpenAI-совместимый** провайдер: `LLM_PROVIDER=openai-compatible`, плюс `LLM_BASE_URL`, `LLM_API_KEY` и `LLM_MODEL`.
+- **OpenAI-совместимый** провайдер: `LLM_PROVIDER=openai-compatible`, плюс `LLM_BASE_URL`, `LLM_API_KEY` и `LLM_MODEL`. Необязательный `LLM_REASONING_EFFORT` (`none` | `low` | `medium` | `high`) передаётся как `reasoning_effort`.
+- **Локальная модель через Ollama** (без внешних ключей; проверено на RTX 4070 Ti 12 ГБ):
+
+  ```env
+  LLM_PROVIDER=openai-compatible
+  LLM_BASE_URL=http://127.0.0.1:11434/v1
+  LLM_API_KEY=ollama
+  LLM_MODEL=qwen3.5:9b-q8_0
+  LLM_REASONING_EFFORT=none
+  LLM_TIMEOUT_MS=120000
+  ```
+
+  Модель скачивается командой `ollama pull qwen3.5:9b-q8_0` (около 10 ГБ). `LLM_REASONING_EFFORT=none` отключает «размышления» модели: без этого qwen3.5 возвращает пустой ответ в JSON-режиме, а gemma4 отвечает 15–100 с. С отключением: разбор намерения занимает 3–5 с, ранжирование 7–15 с, рекомендация при задержке около 4 с. Первый запрос после простоя дольше: модель загружается в видеопамять. Запасной вариант — `gemma4:12b-it-qat`. В интерфейсе модель подписана как «LIVE LLM · 127.0.0.1:11434 · qwen3.5:9b-q8_0».
 - `LLM_PROVIDER=mock` — детерминированная заглушка **только для тестов**. В интерфейсе она везде подписана «MOCK LLM — не языковая модель».
 
 ### MCP ЮKassa

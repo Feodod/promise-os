@@ -20,7 +20,7 @@ import { estimateEta } from "./agent/catalog-search";
 import type { Offer } from "./agent/assistant";
 import { assertTransition } from "@/lib/domain/promise-state";
 import { formatMoney, multiplyMinor, sumMinor } from "@/lib/domain/money";
-import type { BuyerContact, BuyerIntent } from "@/lib/domain/schemas";
+import type { BuyerContact, BuyerIntent, DeliveryOption } from "@/lib/domain/schemas";
 import type { SessionMode } from "@/lib/domain/types";
 import { formatLocal } from "@/lib/domain/time";
 
@@ -67,6 +67,10 @@ export function buildTerms(
     "Деньги списываются только после вашего подтверждения на странице ЮKassa.",
   ];
   if (deadlineIso) conditions.unshift(`Критичное условие: доставить до ${formatLocal(deadlineIso, merchant.timezone)}.`);
+  else if (deadlineText) {
+    // The buyer named a deadline that could not be turned into a date and time: it is not enforced, say so.
+    conditions.unshift(`Срок «${deadlineText}» не подтверждён: его не удалось перевести в точные дату и время, поэтому магазин его не проверяет и не гарантирует.`);
+  }
   if (merchant.policy.allowedActions.includes("replace_delivery_provider")) {
     conditions.push(
       `При риске опоздания магазин может за свой счёт (до ${formatMoney(merchant.policy.rescueBudgetMinor)}) сменить курьера. Замена товара — только с вашего согласия.`,
@@ -85,6 +89,58 @@ export function buildTerms(
     merchantName: merchant.name,
   };
   return { terms, itemRows: itemRows.map((r) => ({ catalogItemId: r.catalogItemId, sku: r.sku, title: r.title, quantity: r.quantity, unitPriceMinor: r.unitPriceMinor, lineTotalMinor: r.lineTotalMinor })) };
+}
+
+/**
+ * Delivery ETA forecast if the order were handed over *now* (prep of the slowest item + delivery option ETA).
+ * The creation-time ETA goes stale while the buyer hesitates; approval, payment and the start of
+ * monitoring must use this fresh forecast.
+ */
+export function freshDeliveryEtaIso(merchant: Merchant, promise: PromiseRecord, now: string = nowIso()): string {
+  const optionId = promise.delivery.optionId || promise.terms.deliveryOption.id;
+  const option = merchant.config.deliveryOptions.find((o) => o.id === optionId);
+  if (!option) {
+    // Unknown option (config changed): keep the originally forecast lead time, counted from now.
+    const leadMs = Math.max(0, Date.parse(promise.terms.deliveryOption.etaIso) - Date.parse(promise.createdAt));
+    return new Date(Date.parse(now) + leadMs).toISOString();
+  }
+  let latest: string | null = null;
+  for (const line of promise.terms.items) {
+    const item = catalog.getBySku(merchant.id, line.sku);
+    const eta = estimateEta({ attributes: item?.attributes ?? {} }, option, now);
+    if (latest === null || Date.parse(eta) > Date.parse(latest)) latest = eta;
+  }
+  return latest ?? estimateEta({ attributes: {} }, option, now);
+}
+
+const PREP_ONLY: DeliveryOption = { id: "prep-only", name: "prep", provider: "prep", etaMinutes: 0, priceMinor: 0 };
+
+/**
+ * When the slowest item of the order is ready to hand to a courier if preparation starts at `startIso`.
+ * Same prep inputs as freshDeliveryEtaIso (estimateEta with a zero-minute delivery leg).
+ */
+export function orderReadyAtIso(merchant: Merchant, promise: PromiseRecord, startIso: string): string {
+  let latest: string | null = null;
+  for (const line of promise.terms.items) {
+    const item = catalog.getBySku(merchant.id, line.sku);
+    const ready = estimateEta({ attributes: item?.attributes ?? {} }, PREP_ONLY, startIso);
+    if (latest === null || Date.parse(ready) > Date.parse(latest)) latest = ready;
+  }
+  return latest ?? estimateEta({ attributes: {} }, PREP_ONLY, startIso);
+}
+
+/** Refuses (409 DEADLINE_NOT_MET) when the buyer's deadline can no longer be met with a fresh ETA. */
+export function assertDeadlineAchievable(merchant: Merchant, promise: PromiseRecord, now: string = nowIso()): void {
+  if (!promise.deadlineAt) return;
+  const etaIso = freshDeliveryEtaIso(merchant, promise, now);
+  if (Date.parse(promise.deadlineAt) <= Date.parse(now) || Date.parse(etaIso) > Date.parse(promise.deadlineAt)) {
+    throw new ApiError(
+      409,
+      "DEADLINE_NOT_MET",
+      `Срок ${formatLocal(promise.deadlineAt, merchant.timezone)} больше не выполним: доставка успеет не раньше ${formatLocal(etaIso, merchant.timezone)}. Оформите заказ заново`,
+      { deadlineIso: promise.deadlineAt, etaIso },
+    );
+  }
 }
 
 /** Terms hash excludes the ETA forecast (it moves with time) but includes everything the buyer agrees to. */
@@ -165,7 +221,7 @@ export function createPromiseFromOffer(merchant: Merchant, sessionId: string, co
   if (!offer) throw new ApiError(400, "UNKNOWN_OFFER", "Этого варианта нет среди предложенных");
   const intent = conv.intent;
   const deadlineIso = offer.deadlineIso;
-  const built = buildTerms(merchant, [{ sku: offer.sku, quantity: offer.quantity }], offer.delivery.optionId, deadlineIso, intent?.deadlineText ?? null);
+  const built = buildTerms(merchant, [{ sku: offer.sku, quantity: offer.quantity }], offer.delivery.optionId, deadlineIso, intent?.deadlineText ?? intent?.deadlineLocalTime ?? null);
   const budgetMinor = intentBudget(conv);
   if (budgetMinor !== null && built.terms.amountMinor > budgetMinor) {
     throw new ApiError(409, "OVER_BUDGET", `Сумма ${formatMoney(built.terms.amountMinor)} превышает ваш бюджет ${formatMoney(budgetMinor)}`);
@@ -212,6 +268,8 @@ export function approvePromise(
   if (merchant.config.receipt.enabled && !input.contact.email && !input.contact.phone) {
     throw new ApiError(400, "CONTACT_REQUIRED", "Для чека нужна почта или телефон");
   }
+  // Consent to a deadline that can no longer be met would take money for a broken promise.
+  assertDeadlineAchievable(merchant, promise);
   assertTransition(promise.status, "APPROVED");
   const now = nowIso();
   const okUpdate = tx(() => {

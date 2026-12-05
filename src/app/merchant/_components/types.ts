@@ -27,6 +27,8 @@ export type PromiseRow = {
 
 export type Overview = {
   tenant: TenantSummary;
+  /** No MERCHANT_ACCESS_CODE in APP_MODE=demo: the console is open to every visitor and the UI must say so. */
+  demoOpenAccess: boolean;
   counts: Record<string, number>;
   promises: PromiseRow[];
   awaiting: AgentAction[];

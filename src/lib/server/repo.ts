@@ -700,6 +700,13 @@ export const payments = {
   list(merchantId: string, limit = 100): PaymentRecord[] {
     return all("SELECT * FROM payments WHERE merchant_id = ? ORDER BY created_at DESC LIMIT ?", merchantId, limit).map(mapPayment);
   },
+  /**
+   * Is this provider payment id recorded on any attempt other than `exceptAttemptId`? Deliberately across
+   * tenants: demo merchants may share one YooKassa shop, and a provider payment belongs to one attempt only.
+   */
+  isExternalIdTaken(externalPaymentId: string, exceptAttemptId: string): boolean {
+    return one("SELECT 1 AS taken FROM payments WHERE external_payment_id = ? AND id <> ? LIMIT 1", externalPaymentId, exceptAttemptId) !== undefined;
+  },
   /** Throws a UNIQUE violation if another active attempt holds the lock for this Promise. */
   insertReserved(p: { merchantId: string; promiseId: string; amountMinor: number; currency: string; description: string }): PaymentRecord {
     const id = newId();
@@ -808,10 +815,17 @@ export const refunds = {
   listByPromise(merchantId: string, promiseId: string): RefundRecord[] {
     return all("SELECT * FROM refunds WHERE merchant_id = ? AND promise_id = ? ORDER BY created_at DESC", merchantId, promiseId).map(mapRefund);
   },
+  /** Refunds that still need staff attention (decision, reconciliation, or a manual refund in the YooKassa dashboard). */
   listOpen(merchantId: string): RefundRecord[] {
-    return all("SELECT * FROM refunds WHERE merchant_id = ? AND state IN ('REQUESTED','OUTCOME_UNKNOWN','MANUAL') ORDER BY created_at", merchantId).map(
-      mapRefund,
-    );
+    return all(
+      "SELECT * FROM refunds WHERE merchant_id = ? AND state IN ('REQUESTED','APPROVED_SENDING','OUTCOME_UNKNOWN','MANUAL') ORDER BY created_at",
+      merchantId,
+    ).map(mapRefund);
+  },
+  /** Local refund already linked to this provider refund id (a provider refund is adopted at most once). */
+  findByExternalId(merchantId: string, externalRefundId: string): RefundRecord | null {
+    const r = one("SELECT * FROM refunds WHERE merchant_id = ? AND external_refund_id = ?", merchantId, externalRefundId);
+    return r ? mapRefund(r) : null;
   },
   insert(r: { merchantId: string; promiseId: string; paymentId: string; amountMinor: number; reason: string; requestedBy: string }): RefundRecord {
     const id = newId();

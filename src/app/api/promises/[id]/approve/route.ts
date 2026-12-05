@@ -1,6 +1,6 @@
 import { handle, ok, readJson, ApiError, buyerKey } from "@/lib/server/context";
 import { sessions } from "@/lib/server/repo";
-import { loadPromiseForCaller, promiseView } from "@/lib/server/views";
+import { freshCapabilities, loadPromiseForCaller, promiseView } from "@/lib/server/views";
 import { approvePromise } from "@/lib/server/promise-service";
 import { ApprovePromiseRequestSchema, BuyerContactSchema } from "@/lib/domain/schemas";
 
@@ -18,6 +18,7 @@ export async function POST(request: Request, ctx: RouteContext<"/api/promises/[i
     const body = Body.parse(await readJson(request));
     const contact = { ...body.contact, email: body.contact.email || undefined, phone: body.contact.phone || undefined };
     const updated = approvePromise(merchant, promise, { termsVersion: body.termsVersion, termsHash: body.termsHash, contact });
-    return ok(promiseView(merchant, updated, asStaff));
+    // Fresh capabilities: right after approval the buyer must see «Создать платёж» even before any staff MCP check.
+    return ok(promiseView(merchant, updated, asStaff, await freshCapabilities(merchant.id)));
   });
 }

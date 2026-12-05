@@ -1,13 +1,13 @@
 import { handle, ok, currentTenant, isStaff } from "@/lib/server/context";
 import { merchants } from "@/lib/server/repo";
-import { cachedCapabilities } from "@/lib/server/views";
+import { freshCapabilities } from "@/lib/server/views";
 import { llm } from "@/lib/server/llm/provider";
 
 /** Public tenant info for buyers (no secrets, no masked tokens). */
 export async function GET() {
   return handle(async () => {
     const m = await currentTenant();
-    const caps = cachedCapabilities(m.id);
+    const caps = await freshCapabilities(m.id);
     const l = llm();
     return ok({
       current: {

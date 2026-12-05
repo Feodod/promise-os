@@ -4,10 +4,19 @@ import { agentRuns, conversations, experiments, type Conversation, type Merchant
 import { redact } from "../security";
 import { llm, LlmError, type LlmMessage, type LlmProvider } from "../llm/provider";
 import { intentSystemPrompt, rankingSystemPrompt } from "./prompts";
-import { searchCatalog, type Candidate } from "./catalog-search";
+import { diverseShortlist, searchCatalog, type Candidate } from "./catalog-search";
 import { BuyerIntentSchema, RankingSchema, type BuyerIntent } from "@/lib/domain/schemas";
 import { majorToMinor } from "@/lib/domain/money";
 import { localToUtcIso, nowInZone } from "@/lib/domain/time";
+
+/** "сегодня 16:35" / "завтра 12:00" / "2026-12-08 10:00" in the shop's timezone — unambiguous for small models. */
+function localDayTime(iso: string, timeZone: string): string {
+  const today = nowInZone(timeZone);
+  const at = nowInZone(timeZone, new Date(iso));
+  const tomorrow = nowInZone(timeZone, new Date(Date.now() + 86_400_000)).date;
+  const day = at.date === today.date ? "сегодня" : at.date === tomorrow ? "завтра" : at.date;
+  return `${day} ${at.time}`;
+}
 
 export type Offer = Candidate & { rank: number; reason: string; tradeoffs: string[]; fitScore: number; deadlineIso: string | null };
 
@@ -25,6 +34,9 @@ export type AssistantTurn = {
 };
 
 const MAX_CLARIFICATIONS = 2;
+/** Largest quantity of one item the shop takes in a single order. */
+export const MAX_QUANTITY_PER_ORDER = 20;
+const SHORTLIST_SIZE = 8;
 
 async function runStructured<T>(
   provider: LlmProvider,
@@ -81,19 +93,28 @@ export function deriveConstraints(merchant: Merchant, intent: BuyerIntent, categ
   if (intent.budgetMaxMajor !== null && intent.budgetMaxMajor > 0) budgetMinor = majorToMinor(Math.round(intent.budgetMaxMajor));
 
   let deadlineIso: string | null = null;
+  // PAST: the named time has passed; UNPARSED: a time was named but could not be converted.
+  // In both cases there is no enforceable deadline, so the caller must ask again or say so explicitly.
+  let deadlineIssue: "PAST" | "UNPARSED" | null = null;
   if (intent.deadlineLocalTime) {
     const date = intent.deadlineLocalDate ?? nowInZone(merchant.timezone, now).date;
     deadlineIso = localToUtcIso(date, intent.deadlineLocalTime, merchant.timezone);
-    if (!deadlineIso) warnings.push("Не удалось разобрать срок — уточните время");
-    else if (Date.parse(deadlineIso) <= now.getTime()) {
+    if (!deadlineIso) {
+      warnings.push("Не удалось разобрать срок — уточните время");
+      deadlineIssue = "UNPARSED";
+    } else if (Date.parse(deadlineIso) <= now.getTime()) {
       warnings.push("Названный срок уже прошёл");
       deadlineIso = null;
+      deadlineIssue = "PAST";
     } else if (Date.parse(deadlineIso) - now.getTime() < merchant.policy.minLeadMinutes * 60_000) {
       warnings.push(`До срока меньше ${merchant.policy.minLeadMinutes} мин — магазин может не успеть`);
     }
   }
-  const quantity = intent.quantity && intent.quantity > 0 && intent.quantity <= 20 ? intent.quantity : 1;
-  return { category, budgetMinor, deadlineIso, quantity, warnings };
+  // A quantity above the limit is never silently replaced: the caller tells the buyer the limit.
+  const quantityOverLimit = intent.quantity !== null && intent.quantity > MAX_QUANTITY_PER_ORDER;
+  if (quantityOverLimit) warnings.push(`В одном заказе можно оформить не больше ${MAX_QUANTITY_PER_ORDER} шт.`);
+  const quantity = intent.quantity !== null && intent.quantity > 0 ? intent.quantity : 1;
+  return { category, budgetMinor, deadlineIso, deadlineIssue, quantity, quantityOverLimit, warnings };
 }
 
 export async function handleBuyerMessage(
@@ -138,17 +159,47 @@ export async function handleBuyerMessage(
     llm: { status: status.status, label: status.label },
   };
 
-  // 2. Clarify if the model says critical information is missing (bounded number of rounds).
-  const needsDeadlineAgain = derived.warnings.includes("Названный срок уже прошёл");
-  if ((intent.missingInformation.length > 0 && intent.clarificationQuestion && clarificationsSoFar < MAX_CLARIFICATIONS) || needsDeadlineAgain) {
-    const question = needsDeadlineAgain ? "Этот срок уже прошёл. К какому времени нужно доставить?" : intent.clarificationQuestion!;
+  const canClarify = clarificationsSoFar < MAX_CLARIFICATIONS;
+  const askedDeadline = (intent.deadlineText ?? intent.deadlineLocalTime ?? "").slice(0, 60);
+  const clarify = (question: string): AssistantTurn => {
     const reply = `❓ ${question}`;
     conv.messages.push({ role: "assistant", content: reply, at: new Date().toISOString() });
     conv.intent = intent;
     conversations.save(conv);
     experiments.add({ merchantId: merchant.id, sessionId, mode: "PROMISE_AI", eventName: "clarification_asked" });
     return { ...base, reply, kind: "CLARIFICATION", offers: [], rejected: [], unverifiableClaims: [], messages: conv.messages };
+  };
+
+  // 2. Clarify if critical information is missing or unusable (bounded number of rounds).
+  if (derived.deadlineIssue === "PAST") return clarify("Этот срок уже прошёл. К какому времени нужно доставить?");
+  if (derived.quantityOverLimit) {
+    const limitText = `В одном заказе магазин может оформить не больше ${MAX_QUANTITY_PER_ORDER} шт., а вы просили ${intent.quantity}.`;
+    if (canClarify) return clarify(`${limitText} Сколько штук оформить (до ${MAX_QUANTITY_PER_ORDER})?`);
+    // Out of clarification rounds: still never substitute another quantity on the buyer's behalf.
+    const reply = `${limitText} Напишите количество до ${MAX_QUANTITY_PER_ORDER} шт. — подберу снова.`;
+    conv.messages.push({ role: "assistant", content: reply, at: new Date().toISOString() });
+    conv.intent = intent;
+    conv.offers = [];
+    conversations.save(conv);
+    return { ...base, reply, kind: "NO_MATCH", offers: [], rejected: [], unverifiableClaims: [], messages: conv.messages };
   }
+  if (derived.deadlineIssue === "UNPARSED" && canClarify) {
+    return clarify(`Не получилось понять срок${askedDeadline ? ` «${askedDeadline}»` : ""}. К какому времени нужно доставить? Например: «к 18:30».`);
+  }
+  // Small models often list a field as "missing" although they extracted it; trust the validated values instead.
+  const stillMissing = intent.missingInformation.filter((m) => {
+    if (derived.category && /categor|категор|тип товар|что именно/i.test(m)) return false;
+    if (derived.budgetMinor !== null && /budget|бюджет|цен|сумм/i.test(m)) return false;
+    if (derived.deadlineIso && /deadline|срок|врем|дат|когда/i.test(m)) return false;
+    return true;
+  });
+  // A category plus a budget or a deadline is enough to search; taste questions would only add a round trip.
+  const enoughToSearch = derived.category !== null && (derived.budgetMinor !== null || derived.deadlineIso !== null);
+  if (!enoughToSearch && stillMissing.length > 0 && intent.clarificationQuestion && canClarify) return clarify(intent.clarificationQuestion);
+
+  // Out of clarification rounds with an unparsed deadline: offers are shown, but explicitly marked as not deadline-checked.
+  const deadlineUnchecked = derived.deadlineIssue === "UNPARSED";
+  const deadlineUncheckedNote = `Срок${askedDeadline ? ` «${askedDeadline}»` : ""} не распознан, поэтому варианты не проверены на успевание к сроку.`;
 
   // 3. Backend search: prices, stock and delivery feasibility come from the catalog/adapters only.
   const nowIso = new Date().toISOString();
@@ -164,7 +215,7 @@ export async function handleBuyerMessage(
 
   if (candidates.length === 0) {
     const reasons = rejected.slice(0, 4).map((r) => `${r.name} — ${r.reason}`).join("; ");
-    const reply = `В каталоге «${merchant.name}» нет вариантов, которые проходят по всем условиям.${reasons ? ` Проверено: ${reasons}.` : ""} Можно изменить бюджет или срок — подберу снова.`;
+    const reply = `В каталоге «${merchant.name}» нет вариантов, которые проходят по всем условиям.${reasons ? ` Проверено: ${reasons}.` : ""} Можно изменить бюджет или срок — подберу снова.${deadlineUnchecked ? ` ${deadlineUncheckedNote}` : ""}`;
     conv.messages.push({ role: "assistant", content: reply, at: new Date().toISOString() });
     conv.intent = intent;
     conv.offers = [];
@@ -173,7 +224,8 @@ export async function handleBuyerMessage(
   }
 
   // 4. LLM ranks only the verified candidates.
-  const shortlist = candidates.slice(0, 8);
+  // Without a category filter, keep the shortlist spread across categories rather than alphabetical-first.
+  const shortlist = diverseShortlist(candidates, SHORTLIST_SIZE);
   const ranking = await runStructured(provider, merchant.id, conv.id, "ranking", {
     system: rankingSystemPrompt(merchant),
     messages: [
@@ -186,9 +238,12 @@ CANDIDATES_JSON: ${JSON.stringify(
             sku: c.sku,
             name: c.name,
             description: c.description,
-            priceMinor: c.priceMinor,
-            totalMinor: c.totalMinor,
-            deliveryEta: c.delivery.etaIso,
+            // Rubles and shop-local time: small local models misread kopecks and UTC ISO strings.
+            priceRub: c.priceMinor / 100,
+            totalRub: c.totalMinor / 100,
+            deliveryEtaLocal: localDayTime(c.delivery.etaIso, merchant.timezone),
+            // Server-verified; the model must not re-judge it.
+            meetsDeadline: derived.deadlineIso ? Date.parse(c.delivery.etaIso) <= Date.parse(derived.deadlineIso) : null,
             deliveryName: c.delivery.name,
             attributes: c.attributes,
             safetyNote: c.safetyNote,
@@ -202,6 +257,7 @@ CANDIDATES_JSON: ${JSON.stringify(
   });
 
   // 5. Re-verify: drop SKUs the model invented, keep catalog prices.
+  const withDeadlineNote = (tradeoffs: string[]) => (deadlineUnchecked ? ["Срок не проверен: время доставки не распознано", ...tradeoffs] : tradeoffs);
   const bySku = new Map(shortlist.map((c) => [c.sku, c]));
   const offers: Offer[] = [];
   const seen = new Set<string>();
@@ -209,15 +265,16 @@ CANDIDATES_JSON: ${JSON.stringify(
     const c = bySku.get(r.sku);
     if (!c || seen.has(r.sku)) continue;
     seen.add(r.sku);
-    offers.push({ ...c, rank: offers.length + 1, reason: r.reason, tradeoffs: r.tradeoffs, fitScore: Math.max(0, Math.min(1, r.fitScore)), deadlineIso: derived.deadlineIso });
+    offers.push({ ...c, rank: offers.length + 1, reason: r.reason, tradeoffs: withDeadlineNote(r.tradeoffs), fitScore: Math.max(0, Math.min(1, r.fitScore)), deadlineIso: derived.deadlineIso });
     if (offers.length >= 3) break;
   }
   if (offers.length === 0) {
     // Model returned nothing usable: fall back to the server order rather than inventing.
-    shortlist.slice(0, 3).forEach((c, i) => offers.push({ ...c, rank: i + 1, reason: "Подходит по бюджету, наличию и сроку (проверено сервером)", tradeoffs: [], fitScore: 0.5, deadlineIso: derived.deadlineIso }));
+    const reason = deadlineUnchecked ? "Подходит по бюджету и наличию (проверено сервером); срок не проверен" : "Подходит по бюджету, наличию и сроку (проверено сервером)";
+    shortlist.slice(0, 3).forEach((c, i) => offers.push({ ...c, rank: i + 1, reason, tradeoffs: withDeadlineNote([]), fitScore: 0.5, deadlineIso: derived.deadlineIso }));
   }
 
-  const reply = ranking.summary;
+  const reply = deadlineUnchecked ? `⚠ ${deadlineUncheckedNote} ${ranking.summary}` : ranking.summary;
   conv.messages.push({ role: "assistant", content: reply, at: new Date().toISOString() });
   conv.intent = intent;
   conv.offers = offers;

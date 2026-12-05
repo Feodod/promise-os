@@ -1,4 +1,5 @@
-import { handle, ok, requireStaff, currentTenant } from "@/lib/server/context";
+import { handle, ok, requireStaff, currentTenant, staffAccessConfigured } from "@/lib/server/context";
+import { env } from "@/lib/server/env";
 import { agentActions, agentRuns, mcpTraces, promises, refunds, timeline } from "@/lib/server/repo";
 import { tenantSummary } from "@/lib/server/views";
 
@@ -8,6 +9,8 @@ export async function GET() {
     const merchant = await currentTenant();
     return ok({
       tenant: tenantSummary(merchant),
+      // No access code in demo mode: the console is open to every visitor and the UI must say so.
+      demoOpenAccess: !staffAccessConfigured() && env().APP_MODE === "demo",
       counts: promises.countByStatus(merchant.id),
       promises: promises.list(merchant.id, 100).map((p) => ({
         id: p.id, code: p.code, mode: p.mode, goal: p.goal, status: p.status, paymentMode: p.paymentMode,

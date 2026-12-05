@@ -6,6 +6,7 @@ import { api, errorText, ApiClientError } from "@/lib/client/api";
 import { formatDateTime, formatMoney, formatTime } from "@/lib/client/format";
 import { Button, Card, Empty, ErrorBox, Loading, Notice, PaymentStateBadge, SourceBadge, StatusBadge, cx } from "@/components/ui";
 import type { PromiseView } from "@/lib/server/views";
+import { REFUND_STATE_LABEL } from "@/app/merchant/_components/types";
 
 type RecoveryOptionView = {
   id: string;
@@ -29,10 +30,48 @@ type ProposalView = {
 const POLL_STEPS = [2000, 3000, 5000, 8000, 13000, 20000];
 const TERMINAL = ["FULFILLED", "FAILED", "CANCELLED"];
 
+type PaymentAttemptView = PromiseView["payments"][number];
+type StaffPaymentBody = { type: "confirm_not_created" } | { type: "adopt"; externalPaymentId: string } | { type: "cancel_mismatch" };
+
+/**
+ * What staff may do about the active payment attempt. Mirrors staffResolvePayment: the Promise must still wait
+ * for a payment decision (PAYMENT_PENDING / AWAITING_HUMAN), otherwise every resolve returns 409.
+ *  - «Платёж не создан» only for OUTCOME_UNKNOWN with no provider payment id and no provider status:
+ *    a known provider payment must never unlock a second create_payment.
+ *  - MANUAL_REVIEW means several provider payments with this code were found: staff adopt one of them by id.
+ *  - CREATING is normally a request in flight: staff can only re-check it; the server recovers a stale one.
+ */
+export function staffPaymentOptions(promiseStatus: string, attempt: Pick<PaymentAttemptView, "attemptState" | "externalPaymentId" | "providerStatus"> | null | undefined) {
+  if (!attempt || (promiseStatus !== "PAYMENT_PENDING" && promiseStatus !== "AWAITING_HUMAN")) return null;
+  const s = attempt.attemptState;
+  if (!["CREATING", "OUTCOME_UNKNOWN", "MANUAL_REVIEW", "MISMATCH"].includes(s)) return null;
+  const providerPaymentKnown = Boolean(attempt.externalPaymentId || attempt.providerStatus);
+  return {
+    checkCreating: s === "CREATING",
+    confirmNotCreated: s === "OUTCOME_UNKNOWN" && !providerPaymentKnown,
+    adopt: s === "OUTCOME_UNKNOWN" || s === "MANUAL_REVIEW",
+    cancelMismatch: s === "MISMATCH",
+  };
+}
+
+/**
+ * live: create_payment/get_payment found by tools/list.
+ * mcp_unavailable: a token is configured but tools/list failed or has not run yet — no demo order (the server refuses it);
+ *   «Создать платёж» re-runs tools/list on the server and fails with a clear message if MCP is still down.
+ * no_mcp: no token, or a successful tools/list proved the payment tools are missing — the demo path applies.
+ */
+export function checkoutMode(caps: Pick<PromiseView["capabilities"], "liveCheckout" | "configured" | "status">): "live" | "mcp_unavailable" | "no_mcp" {
+  if (caps.liveCheckout) return "live";
+  if (caps.configured && caps.status !== "MISSING_TOOLS") return "mcp_unavailable";
+  return "no_mcp";
+}
+
 export function PromiseClient({ id }: { id: string }) {
   const [view, setView] = useState<PromiseView | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // Which action produced `error`: staff payment decisions show it inside the staff panel.
+  const [errorKey, setErrorKey] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [pollTick, setPollTick] = useState(0);
   const pollIdx = useRef(0);
@@ -61,9 +100,11 @@ export function PromiseClient({ id }: { id: string }) {
   }, [id]);
 
   const status = view?.promise.status;
-  const activePending = view?.payments.some((p) => p.active && p.attemptState === "PENDING") ?? false;
+  // PENDING: the buyer pays on the YooKassa page. CREATING: create_payment is in flight — the status endpoint
+  // also recovers an attempt stuck there (never sent → released, sent → reconciliation), so it is polled too.
+  const activePending = view?.payments.some((p) => p.active && (p.attemptState === "PENDING" || p.attemptState === "CREATING")) ?? false;
 
-  // Payment status polling with backoff while the buyer pays on the YooKassa page (get_payment via server).
+  // Payment status polling with backoff (get_payment via server).
   useEffect(() => {
     if (status !== "PAYMENT_PENDING" || !activePending) {
       pollIdx.current = 0;
@@ -84,24 +125,28 @@ export function PromiseClient({ id }: { id: string }) {
     return () => clearTimeout(t);
   }, [id, status, activePending, pollTick]);
 
-  // Light refresh in other live states (timeline updates from staff actions).
+  // Light refresh in other live states (timeline updates from staff actions). Also while a payment
+  // attempt waits for reconciliation (OUTCOME_UNKNOWN / MANUAL_REVIEW / MISMATCH), so the
+  // staff resolution shows up without a manual click.
   useEffect(() => {
-    if (!status || TERMINAL.includes(status) || status === "PAYMENT_PENDING") return;
+    if (!status || TERMINAL.includes(status) || (status === "PAYMENT_PENDING" && activePending)) return;
     const t = setInterval(() => {
       if (document.visibilityState === "visible") void load();
     }, 8000);
     return () => clearInterval(t);
-  }, [status, load]);
+  }, [status, activePending, load]);
 
   async function act<T>(key: string, fn: () => Promise<T>, after?: (r: T) => void) {
     setBusy(key);
     setError(null);
+    setErrorKey(null);
     try {
       const r = await fn();
       if (after) after(r);
       else await load();
     } catch (e) {
       setError(errorText(e));
+      setErrorKey(key);
       if (e instanceof ApiClientError && e.status === 409) await load();
     } finally {
       setBusy(null);
@@ -115,7 +160,8 @@ export function PromiseClient({ id }: { id: string }) {
   const tz = merchant.timezone;
   const isDemoOrder = p.paymentMode === "DEMO_NO_PAYMENT";
   const pendingAction = view.actions.find((a) => a.status === "AWAITING_HUMAN" && a.actionType === "recovery");
-  const unresolvedPayment = view.payments.find((x) => x.active && ["OUTCOME_UNKNOWN", "MANUAL_REVIEW", "MISMATCH"].includes(x.attemptState));
+  const mode = checkoutMode(caps);
+  const staffError = errorKey?.startsWith("staff-") ? error : null;
 
   return (
     <div className="space-y-4">
@@ -130,8 +176,10 @@ export function PromiseClient({ id }: { id: string }) {
         <SourceBadge source={p.mode === "BASELINE" ? "LIVE_APP" : "LLM"}>{p.mode === "BASELINE" ? "обычный магазин" : "PROMISE.OS AI"}</SourceBadge>
         {isDemoOrder ? (
           <SourceBadge source="DEMO">DEMO / NO LIVE PAYMENT</SourceBadge>
-        ) : caps.liveCheckout ? (
+        ) : mode === "live" ? (
           <SourceBadge source="LIVE_MCP">оплата через MCP ЮKassa</SourceBadge>
+        ) : mode === "mcp_unavailable" ? (
+          <SourceBadge source="DEMO">MCP ЮKassa временно недоступен</SourceBadge>
         ) : (
           <SourceBadge source="DEMO">MCP не подключён</SourceBadge>
         )}
@@ -139,7 +187,7 @@ export function PromiseClient({ id }: { id: string }) {
           Обновить
         </Button>
       </div>
-      <ErrorBox error={error} />
+      <ErrorBox error={staffError ? null : error} />
 
       <div className="grid gap-4 lg:grid-cols-[1fr_380px]">
         <div className="space-y-4">
@@ -178,12 +226,13 @@ export function PromiseClient({ id }: { id: string }) {
               view={view}
               busy={busy}
               hasPendingAction={Boolean(pendingAction)}
-              unresolvedPaymentState={unresolvedPayment?.attemptState ?? null}
+              error={staffError}
               onDelay={(altExtraCostMinor) =>
                 act("delay-" + altExtraCostMinor, () => api<PromiseView>(`/api/demo/delivery-event`, { body: { promiseId: id, type: "delay", delayMinutesAfterDeadline: 35, altExtraCostMinor } }), setView)
               }
               onDelivered={() => act("delivered", () => api<PromiseView>(`/api/demo/delivery-event`, { body: { promiseId: id, type: "delivered" } }), setView)}
-              onResolve={(body) => act("resolve", () => api(`/api/merchant/payments/resolve`, { body: { promiseId: id, ...body } }))}
+              onResolve={(body) => act("staff-" + body.type, () => api(`/api/merchant/payments/resolve`, { body: { promiseId: id, ...body } }))}
+              onCheckPayment={() => act("staff-check", () => api<PromiseView>(`/api/payments/${id}/status?force=1`), setView)}
             />
           )}
           <TimelineCard view={view} tz={tz} />
@@ -333,7 +382,7 @@ function ConsentForm({ view, busy, onApprove, onCancel }: { view: PromiseView; b
   );
 }
 
-function PaymentPanel({
+export function PaymentPanel({
   view,
   busy,
   onPay,
@@ -350,11 +399,29 @@ function PaymentPanel({
 }) {
   const { promise: p, capabilities: caps, merchant } = view;
   const active = view.payments.find((x) => x.active);
+  const mode = checkoutMode(caps);
   return (
     <Card title="Оплата" actions={<SourceBadge source="LIVE_MCP">MCP ЮKassa</SourceBadge>}>
       {p.status === "APPROVED" && (
         <div className="space-y-3">
-          {caps.liveCheckout ? (
+          {mode === "mcp_unavailable" ? (
+            <>
+              <Notice tone="warn">
+                <b>MCP ЮKassa временно недоступен.</b> {caps.lastError ?? caps.message ?? "Проверка инструментов (tools/list) не прошла."} Платёж не имитируется, демо-заказ без оплаты для этого магазина недоступен.
+              </Notice>
+              <p className="text-sm text-slate-700">
+                Можно повторить попытку: сервер заново проверит MCP ЮKassa и вызовет <code className="rounded bg-slate-100 px-1">create_payment</code> на <b>{formatMoney(p.amountMinor)}</b>, только если он доступен. Повторное нажатие не создаст второй платёж.
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <Button onClick={onPay} loading={busy === "pay"} disabled={busy !== null}>
+                  Повторить попытку оплаты
+                </Button>
+                <Button variant="secondary" onClick={onCancel} loading={busy === "cancel"} disabled={busy !== null}>
+                  Отменить
+                </Button>
+              </div>
+            </>
+          ) : mode === "live" ? (
             <>
               <p className="text-sm text-slate-700">
                 После нажатия сервер вызовет <code className="rounded bg-slate-100 px-1">create_payment</code> через MCP ЮKassa на сумму <b>{formatMoney(p.amountMinor)}</b>. Повторное нажатие не создаст второй платёж.
@@ -383,7 +450,13 @@ function PaymentPanel({
                   Отменить
                 </Button>
               </div>
-              <p className="text-xs text-slate-500">Демо-заказ никогда не получает статус «Оплачено» — он нужен только для репетиции контроля исполнения.</p>
+              {merchant.demoOrdersWithoutPayment ? (
+                <p className="text-xs text-slate-500">Демо-заказ никогда не получает статус «Оплачено» — он нужен только для репетиции контроля исполнения.</p>
+              ) : (
+                view.payments.length > 0 && (
+                  <p className="text-xs text-slate-500">Для этого заказа уже была попытка оплаты через ЮKassa, поэтому демо-заказ без оплаты недоступен.</p>
+                )
+              )}
             </>
           )}
         </div>
@@ -403,7 +476,12 @@ function PaymentPanel({
               <p className="text-xs text-slate-500">Оплата проходит на защищённой странице ЮKassa. Эта страница сама проверяет статус через get_payment; «Оплачено» появится только при статусе succeeded.</p>
             </>
           ) : (
-            <Notice tone="warn">{active.error ?? "Результат создания платежа требует сверки — повторная оплата заблокирована, чтобы не создать дубль."}</Notice>
+            <Notice tone="warn">
+              {active.error ??
+                (active.attemptState === "CREATING"
+                  ? "Платёж создаётся в ЮKassa — страница сама проверит результат. Повторная оплата заблокирована, чтобы не создать дубль."
+                  : "Результат создания платежа требует сверки — повторная оплата заблокирована, чтобы не создать дубль.")}
+            </Notice>
           )}
           <Button variant="secondary" onClick={onCheck} loading={busy === "check"} disabled={busy !== null}>
             Проверить статус сейчас
@@ -435,6 +513,10 @@ function PaymentPanel({
 
 function DeliveryCard({ view }: { view: PromiseView }) {
   const { promise: p, merchant } = view;
+  // Only orders that really entered fulfillment: an explicit demo order or a confirmed (SUCCEEDED) payment.
+  // AWAITING_HUMAN after a payment mismatch is not a delivery.
+  const inFulfillment = p.paymentMode === "DEMO_NO_PAYMENT" || view.payments.some((x) => x.attemptState === "SUCCEEDED");
+  if (!inFulfillment) return null;
   if (!["PAID", "FULFILLMENT_MONITORING", "AT_RISK", "RECOVERY_PROPOSED", "AWAITING_HUMAN", "FULFILLED", "FAILED"].includes(p.status)) return null;
   const late = Boolean(p.deadlineAt) && Date.parse(p.delivery.etaIso) > Date.parse(p.deadlineAt!);
   return (
@@ -479,6 +561,14 @@ function ActionsCard({
         {view.actions.map((a) => {
           const prop = a.proposal as ProposalView;
           const verdict = a.policyVerdict as { decision?: string; summary?: string } | null;
+          const selected = prop.options?.find((o) => o.id === prop.selectedOptionId) ?? null;
+          const approveBlocked = !selected
+            ? "Ни один вариант не прошёл правила — одобрять нечего. Отклоните предложение: заказ останется под угрозой, можно запустить подбор заново или подтвердить доставку."
+            : selected.verdict?.decision === "REJECT"
+              ? "Выбранный вариант запрещён политикой или не спасает срок — его нельзя одобрить. Отклоните предложение."
+              : selected.verdict?.decision === "REQUIRE_BUYER_CONSENT"
+                ? "Вариант меняет товар или цену — нужно новое согласие покупателя, сотрудник не может одобрить его сам. Отклоните предложение."
+                : null;
           return (
             <div key={a.id} className={cx("rounded-lg border p-3", a.status === "AWAITING_HUMAN" ? "border-violet-300 bg-violet-50/40" : "border-slate-200")}>
               <div className="flex flex-wrap items-center gap-2 text-sm">
@@ -524,13 +614,22 @@ function ActionsCard({
                 </p>
               )}
               {a.status === "AWAITING_HUMAN" && view.asStaff && a.actionType === "recovery" && (
-                <div className="mt-3 flex flex-wrap gap-2">
-                  <Button onClick={() => onDecide(a.id, "approve")} loading={busy === "rec-approve"} disabled={busy !== null || !prop.selectedOptionId}>
-                    Одобрить вариант
-                  </Button>
-                  <Button variant="secondary" onClick={() => onDecide(a.id, "reject")} loading={busy === "rec-reject"} disabled={busy !== null}>
-                    Отклонить
-                  </Button>
+                <div className="mt-3 space-y-2">
+                  <div className="flex flex-wrap gap-2">
+                    {!approveBlocked && (
+                      <Button onClick={() => onDecide(a.id, "approve")} loading={busy === "rec-approve"} disabled={busy !== null}>
+                        Одобрить вариант
+                      </Button>
+                    )}
+                    <Button variant="secondary" onClick={() => onDecide(a.id, "reject")} loading={busy === "rec-reject"} disabled={busy !== null}>
+                      Отклонить
+                    </Button>
+                  </div>
+                  {approveBlocked ? (
+                    <p className="text-xs text-amber-700">{approveBlocked}</p>
+                  ) : (
+                    <p className="text-xs text-slate-500">При одобрении Policy Engine перепроверит вариант на текущий момент: если срок уже не спасти, применение будет отклонено.</p>
+                  )}
                 </div>
               )}
               {a.status === "AWAITING_HUMAN" && view.asStaff && a.actionType === "refund" && prop.refundId && (
@@ -558,7 +657,7 @@ function ActionsCard({
   );
 }
 
-function RefundCard({ view, busy, onRequest }: { view: PromiseView; busy: string | null; onRequest: (amountMinor: number, reason: string) => void }) {
+export function RefundCard({ view, busy, onRequest }: { view: PromiseView; busy: string | null; onRequest: (amountMinor: number, reason: string) => void }) {
   const [amount, setAmount] = useState("");
   const [reason, setReason] = useState("");
   const r = view.refundable;
@@ -574,12 +673,17 @@ function RefundCard({ view, busy, onRequest }: { view: PromiseView; busy: string
         <ul className="mt-2 space-y-1 text-sm">
           {view.refunds.map((x) => (
             <li key={x.id} className="flex flex-wrap gap-2">
-              <span className="rounded bg-slate-100 px-1.5 text-xs">{x.state}</span> {formatMoney(x.amountMinor)} — {x.reason}
+              <span className="rounded bg-slate-100 px-1.5 text-xs">{REFUND_STATE_LABEL[x.state] ?? x.state}</span> {formatMoney(x.amountMinor)} — {x.reason}
               {x.externalRefundId && <span className="font-mono text-xs">{x.externalRefundId}</span>}
               {x.error && <span className="text-xs text-amber-700">{x.error}</span>}
             </li>
           ))}
         </ul>
+      )}
+      {r.inProgress && (
+        <div className="mt-3">
+          <Notice tone="info">Предыдущий возврат ещё обрабатывается — новый запрос можно отправить после решения сотрудника или сверки с ЮKassa.</Notice>
+        </div>
       )}
       {r.availableMinor > 0 && (
         <form
@@ -600,31 +704,38 @@ function RefundCard({ view, busy, onRequest }: { view: PromiseView; busy: string
   );
 }
 
-function StaffPanel({
+export function StaffPanel({
   view,
   busy,
   hasPendingAction,
-  unresolvedPaymentState,
+  error,
   onDelay,
   onDelivered,
   onResolve,
+  onCheckPayment,
 }: {
   view: PromiseView;
   busy: string | null;
   hasPendingAction: boolean;
-  unresolvedPaymentState: string | null;
+  /** Error of the last staff payment decision (409 PAYMENT_EXISTS, PAYMENT_MISMATCH, FOREIGN_PAYMENT, …). */
+  error: string | null;
   onDelay: (altExtraCostMinor: number) => void;
   onDelivered: () => void;
-  onResolve: (body: { type: "confirm_not_created" } | { type: "adopt"; externalPaymentId: string }) => void;
+  onResolve: (body: StaffPaymentBody) => void;
+  onCheckPayment: () => void;
 }) {
   const [extId, setExtId] = useState("");
   const s = view.promise.status;
-  const monitoring = s === "FULFILLMENT_MONITORING";
+  // Same statuses the server accepts for delay / delivered events: AT_RISK is not a dead end.
+  const monitoring = s === "FULFILLMENT_MONITORING" || s === "AT_RISK";
+  const attempt = view.payments.find((x) => x.active) ?? null;
+  const options = staffPaymentOptions(s, attempt);
   return (
     <Card title="Панель сотрудника" actions={<SourceBadge source="HUMAN">staff</SourceBadge>}>
       <div className="space-y-3 text-sm">
         <div>
           <div className="mb-1 text-xs font-semibold text-slate-500">Сложный кейс: задержка курьера (SIMULATED)</div>
+          {s === "AT_RISK" && <p className="mb-1 text-xs text-rose-700">Заказ под угрозой: можно снова запустить подбор спасения или подтвердить доставку.</p>}
           {monitoring ? (
             <div className="flex flex-wrap gap-2">
               <Button variant="secondary" onClick={() => onDelay(45_000)} loading={busy === "delay-45000"} disabled={busy !== null}>
@@ -637,31 +748,85 @@ function StaffPanel({
                 Событие «доставлено»
               </Button>
             </div>
+          ) : s === "AWAITING_HUMAN" && hasPendingAction ? (
+            <p className="text-xs text-slate-500">Сначала примите решение по предложению агента — после этого снова будут доступны задержка и событие «доставлено».</p>
           ) : (
-            <p className="text-xs text-slate-500">Доступно, когда заказ на контроле исполнения (после оплаты или демо-заказа).</p>
+            <p className="text-xs text-slate-500">Доступно, когда заказ на контроле исполнения или под угрозой (после оплаты или демо-заказа).</p>
           )}
           <p className="mt-1 text-xs text-slate-500">Лимит rescue-бюджета {formatMoney(view.merchant.rescueBudgetMinor)}: доплату в лимите агент применит сам, сверх лимита — эскалация сотруднику.</p>
         </div>
         {hasPendingAction && <Notice tone="info">Есть решение, ожидающее сотрудника — см. блок «Решения агента».</Notice>}
-        {unresolvedPaymentState && (
+        {attempt && options && (
           <div className="rounded-lg border border-rose-200 bg-rose-50 p-2">
-            <div className="text-xs font-semibold text-rose-800">Сверка платежа: {unresolvedPaymentState}</div>
-            <p className="mt-1 text-xs text-rose-800">Проверьте платёж в ЛК ЮKassa или через список платежей get_payments (Mission Control). Повтор create_payment заблокирован.</p>
+            <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-rose-800">
+              Сверка платежа: <PaymentStateBadge state={attempt.attemptState} />
+            </div>
+            {attempt.externalPaymentId && (
+              <p className="mt-1 text-xs text-rose-800">
+                Платёж в ЮKassa: <span className="font-mono">{attempt.externalPaymentId}</span>
+                {attempt.providerStatus && <> · статус {attempt.providerStatus}</>}
+              </p>
+            )}
+            {attempt.error && <p className="mt-1 text-xs text-rose-800">{attempt.error}</p>}
+            <p className="mt-1 text-xs text-rose-800">
+              {options.checkCreating
+                ? "Запрос create_payment ещё выполняется. Если ответ так и не придёт, проверка переведёт попытку в сверку (или закроет её, если запрос не отправлялся). Повтор create_payment заблокирован."
+                : options.cancelMismatch
+                  ? "Платёж в ЮKassa не совпадает с согласованными условиями — «Оплачено» не ставится, ссылка покупателю не показана. Повтор create_payment заблокирован."
+                  : attempt.attemptState === "MANUAL_REVIEW"
+                    ? "Сверка нашла несколько платежей с кодом этого обещания. Найдите нужный в ЛК ЮKassa и укажите его ID — сервер проверит его через get_payment. «Платёж не создан» недоступно: платежи в ЮKassa существуют."
+                    : "Проверьте платёж в ЛК ЮKassa или через список платежей get_payments (Mission Control). Повтор create_payment заблокирован."}
+            </p>
+            <ErrorBox error={error} />
             <div className="mt-2 flex flex-wrap gap-2">
-              <Button
-                variant="secondary"
-                onClick={() => {
-                  if (confirm("Подтвердить, что платёж в ЮKassa НЕ был создан? Блокировка снимется, покупатель сможет оплатить заново.")) onResolve({ type: "confirm_not_created" });
-                }}
-                loading={busy === "resolve"}
-                disabled={busy !== null}
-              >
-                Платёж не создан
-              </Button>
-              <input className="input max-w-[220px]" placeholder="ID платежа ЮKassa" value={extId} onChange={(e) => setExtId(e.target.value)} aria-label="ID платежа ЮKassa" />
-              <Button variant="secondary" onClick={() => onResolve({ type: "adopt", externalPaymentId: extId.trim() })} disabled={busy !== null || extId.trim().length < 8}>
-                Привязать платёж
-              </Button>
+              {options.checkCreating && (
+                <Button variant="secondary" onClick={onCheckPayment} loading={busy === "staff-check"} disabled={busy !== null}>
+                  Проверить попытку оплаты
+                </Button>
+              )}
+              {options.cancelMismatch && (
+                <Button
+                  variant="secondary"
+                  onClick={() => {
+                    if (
+                      confirm(
+                        `Обещание будет отменено, повторная оплата заблокирована. Платёж ${attempt.externalPaymentId ?? ""} не совпадает с условиями — если деньги списаны, оформите возврат в ЛК ЮKassa. Продолжить?`,
+                      )
+                    )
+                      onResolve({ type: "cancel_mismatch" });
+                  }}
+                  loading={busy === "staff-cancel_mismatch"}
+                  disabled={busy !== null}
+                >
+                  Отменить обещание (платёж не совпадает с условиями)
+                </Button>
+              )}
+              {options.confirmNotCreated && (
+                <Button
+                  variant="secondary"
+                  onClick={() => {
+                    if (confirm("Подтвердить, что платёж в ЮKassa НЕ был создан? Блокировка снимется, покупатель сможет оплатить заново.")) onResolve({ type: "confirm_not_created" });
+                  }}
+                  loading={busy === "staff-confirm_not_created"}
+                  disabled={busy !== null}
+                >
+                  Платёж не создан
+                </Button>
+              )}
+              {options.adopt && (
+                <>
+                  <input
+                    className="input max-w-[220px]"
+                    placeholder={attempt.externalPaymentId ?? "ID платежа ЮKassa"}
+                    value={extId}
+                    onChange={(e) => setExtId(e.target.value)}
+                    aria-label="ID платежа ЮKassa"
+                  />
+                  <Button variant="secondary" onClick={() => onResolve({ type: "adopt", externalPaymentId: extId.trim() })} loading={busy === "staff-adopt"} disabled={busy !== null || extId.trim().length < 8}>
+                    Привязать платёж
+                  </Button>
+                </>
+              )}
             </div>
           </div>
         )}

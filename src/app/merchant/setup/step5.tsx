@@ -170,6 +170,12 @@ function ImportReportView({ report }: { report: ImportReport }) {
         <Kpi label="Создано" value={report.created} hint={report.dryRun ? "dry run" : undefined} />
         <Kpi label="Обновлено" value={report.updated} hint={report.dryRun ? "dry run" : undefined} />
       </div>
+      {report.newCategories.length > 0 && (
+        <p className="text-sm text-slate-700">
+          {report.dryRun ? "Новые категории будут добавлены в настройки магазина" : "Новые категории добавлены в настройки магазина"}
+          {" (ИИ-ассистент ищет только по категориям из настроек)"}: {report.newCategories.map((c) => `«${c}»`).join(", ")}
+        </p>
+      )}
       {report.errors.length > 0 && (
         <div className="overflow-x-auto rounded-lg border border-rose-200">
           <table className="w-full min-w-[480px] text-left text-sm">

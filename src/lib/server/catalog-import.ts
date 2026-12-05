@@ -1,7 +1,7 @@
 import "server-only";
 import { CatalogItemInputSchema, type CatalogItemInput } from "@/lib/domain/schemas";
 import { majorToMinor } from "@/lib/domain/money";
-import { catalog, type Merchant } from "./repo";
+import { catalog, merchants, type Merchant } from "./repo";
 import { tx } from "./db";
 
 export type ImportRowError = { row: number; sku: string | null; errors: string[] };
@@ -14,6 +14,8 @@ export type ImportReport = {
   created: number;
   updated: number;
   errors: ImportRowError[];
+  /** Categories of valid rows that the tenant config did not list; a real import adds them to config.categories. */
+  newCategories: string[];
   preview: Array<{ sku: string; name: string; category: string; priceMinor: number; stock: number; active: boolean }>;
 };
 
@@ -74,14 +76,15 @@ function rowsFrom(format: "csv" | "json", content: string): unknown[] {
 
 /**
  * Validates each row with the same schema as the API; invalid rows are reported and never written.
- * dryRun=true only validates. Valid rows are upserted by SKU in one transaction.
+ * dryRun=true only validates. Valid rows are upserted by SKU in one transaction, and categories
+ * not yet in the tenant config are appended to config.categories (reported as newCategories).
  */
 export function importCatalog(merchant: Merchant, format: "csv" | "json", content: string, dryRun: boolean): ImportReport {
   let raw: unknown[];
   try {
     raw = rowsFrom(format, content);
   } catch (e) {
-    return { format, dryRun, total: 0, valid: 0, invalid: 1, created: 0, updated: 0, errors: [{ row: 0, sku: null, errors: [(e as Error).message] }], preview: [] };
+    return { format, dryRun, total: 0, valid: 0, invalid: 1, created: 0, updated: 0, errors: [{ row: 0, sku: null, errors: [(e as Error).message] }], newCategories: [], preview: [] };
   }
   const valid: CatalogItemInput[] = [];
   const errors: ImportRowError[] = [];
@@ -104,6 +107,11 @@ export function importCatalog(merchant: Merchant, format: "csv" | "json", conten
     seen.add(res.data.sku);
     valid.push(res.data);
   });
+  // The AI assistant may only pick a category from config.categories, and search filters by exact category,
+  // so a category that exists only in the catalog would make its items unreachable in AI mode.
+  // (Dry-run validation may be called with a minimal merchant that has no config.)
+  const known = merchant.config?.categories ?? [];
+  const newCategories = [...new Set(valid.map((v) => v.category))].filter((c) => !known.includes(c));
   let created = 0;
   let updated = 0;
   const preview = valid.map((v) => ({ sku: v.sku, name: v.name, category: v.category, priceMinor: majorToMinor(v.price), stock: v.stock, active: v.active }));
@@ -124,7 +132,12 @@ export function importCatalog(merchant: Merchant, format: "csv" | "json", conten
           active: v.active,
         });
       }
+      if (newCategories.length) {
+        const current = merchants.get(merchant.id)?.config ?? merchant.config;
+        const missing = newCategories.filter((c) => !current.categories.includes(c));
+        if (missing.length) merchants.updateConfig(merchant.id, { ...current, categories: [...current.categories, ...missing] });
+      }
     });
   }
-  return { format, dryRun, total: raw.length, valid: valid.length, invalid: errors.length, created, updated, errors, preview: preview.slice(0, 50) };
+  return { format, dryRun, total: raw.length, valid: valid.length, invalid: errors.length, created, updated, errors, newCategories, preview: preview.slice(0, 50) };
 }
