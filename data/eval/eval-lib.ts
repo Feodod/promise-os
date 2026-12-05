@@ -451,7 +451,7 @@ export function buildConclusions(r: EvalRecoveryReport, opts: { productionModel?
       `Jev не запускался${jev?.notRunReason ? ` (${jev.notRunReason})` : ""}: сравнения «специализированная модель решений против обычной LLM» в этом отчёте нет. Цена Jev $0.042 / 1M входных токенов из документации — только справочно, не измерение.`,
     );
   }
-  if (opts.productionModel) out.push(`Рабочий движок приложения сейчас — LLM ${opts.productionModel} (LLM_MODEL); остальные модели прогнаны только для сравнения.`);
+  if (opts.productionModel) out.push(`Рабочий движок приложения — DECISION_ENGINE=auto: Jev (jev-latest), если заданы JEV_API_URL и JEV_API_KEY, иначе LLM ${opts.productionModel} (LLM_MODEL). Остальные модели прогнаны для сравнения.`);
   return out;
 }
 

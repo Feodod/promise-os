@@ -103,7 +103,7 @@ describe("sales recovery eval: conclusions and limitations", () => {
     expect(c).toMatch(/На тех же 2 кейсах: good-9b — причина 100\.0 %/);
     expect(c).toMatch(/Jev не запускался \(нет API-ключа\)/);
     expect(c).toMatch(/только справочно, не измерение/);
-    expect(c).toMatch(/Рабочий движок приложения сейчас — LLM good-9b/);
+    expect(c).toMatch(/Рабочий движок приложения — DECISION_ENGINE=auto: Jev .*иначе LLM good-9b/);
     const l = buildLimitations(r).join("\n");
     expect(l).toMatch(/TEST DATA/);
     expect(l).toMatch(/big-27b — N=2/);
